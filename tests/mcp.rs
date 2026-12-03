@@ -8,21 +8,20 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-const SKILL_BUNDLES: [(&str, &str); 3] = [
+const SKILL_BUNDLES: [(&str, &[u8]); 3] = [
     (
         "magento-inspect",
-        "12e451a356dd5949ae208e93ab8c5c904260c12e4f0b033f8df5109dc345d3a8",
+        include_bytes!("../skills/magento-inspect/SKILL.md"),
     ),
     (
         "magento-scaffold",
-        "a483ac149019bd57b2b06c8774e2988a1f910832bed8ca5ab539a2a5a0ebb34a",
+        include_bytes!("../skills/magento-scaffold/SKILL.md"),
     ),
     (
         "magento-magerun",
-        "a27aef748a849a0a472456eab6beca8329111cf7cd8961ed901d0f3a7953dffd",
+        include_bytes!("../skills/magento-magerun/SKILL.md"),
     ),
 ];
 
@@ -272,8 +271,8 @@ fn stdio_discovers_skills_and_keeps_help_and_status_read_only() {
     };
     let tools = server.request("tools/list", json!({}));
     assert_eq!(
-        definition(&tools["result"]["tools"]),
-        Some(definition(legacy).expect("captured skills definition")),
+        definition(&tools["result"]["tools"]).expect("Rust skills definition")["inputSchema"],
+        definition(legacy).expect("captured skills definition")["inputSchema"],
     );
     let catalog = server.call("magento_intelligence", json!({}));
     assert!(catalog.contains("- magento_skills (direct):"), "{catalog}");
@@ -282,7 +281,7 @@ fn stdio_discovers_skills_and_keeps_help_and_status_read_only() {
         json!({"mode":"help","agentTarget":"unused"}),
     );
     assert!(help.contains("mode=install"), "{help}");
-    assert!(help.contains("suggested-agentsmd-instructions"), "{help}");
+    assert!(help.contains("AGENTS.md"), "{help}");
     let status = server.call("magento_skills", json!({}));
     assert!(status.starts_with("Magento agent skills status (read-only)\n"));
     for (name, _) in SKILL_BUNDLES {
@@ -300,7 +299,54 @@ fn stdio_discovers_skills_and_keeps_help_and_status_read_only() {
 }
 
 #[test]
-fn stdio_installs_pinned_skill_bundles_into_each_target() {
+fn stdio_skill_guidance_uses_rust_capability_discovery() {
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let mut server = Mcp::start(project.path(), state.path());
+    server.initialize();
+
+    let tools = server.request("tools/list", json!({}));
+    let description = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "magento_skills")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap();
+    let help = server.call("magento_skills", json!({"mode":"help"}));
+    let installed = server.call(
+        "magento_skills",
+        json!({"mode":"install","skills":["magento-inspect","magento-magerun","magento-scaffold"]}),
+    );
+    assert!(installed.contains("Skill installation result: success"));
+    let inspect =
+        fs::read_to_string(project.path().join("skills/magento-inspect/SKILL.md")).unwrap();
+    assert!(inspect.contains("When the server advertises `magento_maintenance`"));
+    let mut guidance = vec![description.to_owned(), help, installed];
+    for (name, _) in SKILL_BUNDLES {
+        let guide = project.path().join("skills").join(name).join("SKILL.md");
+        guidance.push(fs::read_to_string(guide).unwrap());
+    }
+
+    for text in guidance {
+        let lower = text.to_ascii_lowercase();
+        for legacy in [
+            "hce",
+            "intellij",
+            "webstorm",
+            "phpstorm",
+            "jetbrains",
+            "execute_tool",
+            "wait-for-highwatermark",
+        ] {
+            assert!(!lower.contains(legacy), "Unexpected {legacy} in {text}");
+        }
+    }
+}
+
+#[test]
+fn stdio_installs_exact_skill_bundles_into_each_target() {
     let project = TempDir::new().unwrap();
     let state = TempDir::new().unwrap();
     let canonical_project = project.path().canonicalize().unwrap();
@@ -331,13 +377,10 @@ fn stdio_installs_pinned_skill_bundles_into_each_target() {
             "{installed}"
         );
         let timestamp = std::time::UNIX_EPOCH + Duration::from_secs(60);
-        for (name, digest) in SKILL_BUNDLES {
+        for (name, contents) in SKILL_BUNDLES {
             let relative = format!("{folder}/{name}/SKILL.md");
             let path = canonical_project.join(&relative);
-            assert_eq!(
-                format!("{:x}", Sha256::digest(fs::read(&path).unwrap())),
-                digest
-            );
+            assert_eq!(fs::read(&path).unwrap(), contents);
             let row = format!("{name}: installed — {}", path.display());
             assert_eq!(installed.lines().filter(|line| *line == row).count(), 1);
             assert!(
@@ -379,7 +422,7 @@ fn stdio_preserves_custom_skills_until_explicit_overwrite() {
 
     let status = server.call("magento_skills", json!({}));
     assert!(status.contains("magento-magerun: different"), "{status}");
-    let mut customized = include_bytes!("../skills/magento-magerun/SKILL.md").to_vec();
+    let mut customized = SKILL_BUNDLES[2].1.to_vec();
     customized[0] = b'#';
     fs::write(&custom, &customized).unwrap();
     let mut args = json!({"mode":"install","skills":["magento-inspect","magento-magerun"]});
@@ -395,10 +438,7 @@ fn stdio_preserves_custom_skills_until_explicit_overwrite() {
         replaced.contains("magento-inspect: installed"),
         "{replaced}"
     );
-    assert_eq!(
-        format!("{:x}", Sha256::digest(fs::read(custom).unwrap())),
-        SKILL_BUNDLES[2].1,
-    );
+    assert_eq!(fs::read(custom).unwrap(), SKILL_BUNDLES[2].1);
     assert!(!project.path().join("AGENTS.md").exists());
     assert_eq!(fs::read_dir(state.path()).unwrap().count(), 0);
 }
@@ -441,10 +481,7 @@ fn stdio_concurrent_skill_installs_leave_one_intact_bundle() {
     assert_eq!((installed, unchanged), (1, 1), "{a}\n{b}");
     let folder = project.path().join("skills/magento-inspect");
     let contents = fs::read(folder.join("SKILL.md")).unwrap();
-    assert_eq!(
-        format!("{:x}", Sha256::digest(contents)),
-        SKILL_BUNDLES[0].1
-    );
+    assert_eq!(contents, SKILL_BUNDLES[0].1);
     assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
 }
 

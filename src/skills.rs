@@ -9,9 +9,6 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use tempfile::NamedTempFile;
 
-const GUIDANCE_URL: &str =
-    "https://github.com/magento/magento2-phpstorm-plugin/wiki/MCP#suggested-agentsmd-instructions";
-
 struct Skill {
     name: &'static str,
     content: &'static [u8],
@@ -22,7 +19,7 @@ const SKILLS: &[Skill] = &[
     Skill {
         name: "magento-scaffold",
         content: include_bytes!("../skills/magento-scaffold/SKILL.md"),
-        purpose: "Use for explicitly requested Magento code creation when magento_scaffold is available (requires the JetBrains PHP plugin).",
+        purpose: "Use for explicit Magento code creation requests when magento_scaffold is advertised.",
     },
     Skill {
         name: "magento-inspect",
@@ -84,7 +81,7 @@ pub(crate) fn execute(project: &Path, args: &Value) -> String {
 fn run(project: &Path, args: &Value) -> Result<String> {
     let mode = args["mode"].as_str().unwrap_or("status");
     if mode == "help" {
-        return Ok(format!(
+        return Ok(
             "Magento and Adobe Commerce bundled agent skills\n\
              Use magento_intelligence for the full Magento MCP tool catalog.\n\
              mode=help: Show this documentation without reading or writing project files.\n\
@@ -95,12 +92,12 @@ fn run(project: &Path, args: &Value) -> Result<String> {
              overwrite: false by default. Review customized files before explicitly replacing them.\n\
              Folders are relative to the project root. Installation works before Magento is configured.\n\
              magento-inspect covers project setup, source inspection, XML diagnostics, and maintenance checks.\n\
-             magento-scaffold documents explicit code creation on a PHP-enabled desktop.\n\
+             magento-scaffold covers explicit code creation when the server advertises magento_scaffold.\n\
              magento-magerun covers command discovery, runtime investigation, and native MCP settings.\n\
              The tool returns per-skill results and suggested Markdown links for the existing AGENTS.md.\n\
-             Suggested project guidance: {GUIDANCE_URL}\n\
-             Example: {{\"mode\":\"install\",\"skills\":[\"magento-inspect\"],\"agentTarget\":\"agents\"}}"
-        ));
+             Example: {\"mode\":\"install\",\"skills\":[\"magento-inspect\"],\"agentTarget\":\"agents\"}"
+                .to_owned(),
+        );
     }
     ensure!(
         matches!(mode, "status" | "install"),
@@ -312,10 +309,9 @@ impl Destination<'_> {
 
 fn add_guidance(lines: &mut Vec<String>, project: &Path, links: &[&Destination<'_>]) {
     lines.extend([
-        "Optional agent skills: magento-inspect for source and maintenance checks, magento-scaffold for requested code generation on a PHP-enabled desktop, and magento-magerun for n98-magerun2 runtime investigation.".to_owned(),
+        "Use magento_intelligence to discover the tools referenced by each guide.".to_owned(),
         "Use magento_skills with mode=status to inspect installed skills, or mode=install, skills=[\"magento-inspect\"], agentTarget=project|agents|codex|claude to install selected skills.".to_owned(),
         "Skill folders are relative to the project root, even when Magento is under src/: project=skills, agents=.agents/skills, codex=.codex/skills, claude=.claude/skills.".to_owned(),
-        format!("Suggested AGENTS.md guidance: {GUIDANCE_URL}"),
         "AGENTS.md was not created or modified. Read the existing project instructions and merge only relevant guidance, preserving project rules and avoiding duplicate links. Adjust relative links if using a nested instructions file.".to_owned(),
     ]);
     let instructions = project.join("AGENTS.md");
@@ -339,6 +335,5 @@ fn add_guidance(lines: &mut Vec<String>, project: &Path, links: &[&Destination<'
                 entry.skill.name, entry.relative, entry.skill.purpose
             ));
         }
-        lines.push(format!("- [Magento MCP project guidance]({GUIDANCE_URL})"));
     }
 }

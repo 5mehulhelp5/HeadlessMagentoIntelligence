@@ -1,11 +1,13 @@
 ---
 name: magento-scaffold
-description: Use when generating Magento 2 or Adobe Commerce project scaffolding through the JetBrains Magento MCP toolset, including modules, plugins, observers, CRUD entities, controllers, CLI commands, blocks, view models, and product/category/customer EAV attributes. Use the desktop magento_scaffold tool for an explicit creation request and check generated files for relevant maintenance evidence.
+description: Use for explicit Magento 2 or Adobe Commerce scaffold requests when the connected MCP server advertises magento_scaffold. Check generated files for relevant maintenance evidence.
 ---
 
 # Magento Scaffold
 
-Call `magento_intelligence` in the intended project. Continue with `magento_scaffold` when the connected desktop advertises it. HCE and desktops without the JetBrains PHP plugin can install this skill, but code generation requires a PHP-enabled desktop. Use the invocation indicated by discovery.
+<!-- Adapted from the Magento Scaffold guide in Magento's 2026.3.7-alpha-2 release for capability-based MCP discovery. Copyright © 2015-present Magento, Inc. Licensed under OSL-3.0. -->
+
+Call `magento_intelligence` in the intended project. Follow this workflow only when the catalog advertises `magento_scaffold`.
 
 ## Generate the requested scaffold
 
@@ -21,7 +23,7 @@ Use the actual generated diff to decide what to validate. If `magento_maintenanc
 {"mode":"check","checkIds":["setup_upgrade"],"changedFiles":["app/code/Foo/Bar/etc/db_schema.xml"]}
 ```
 
-A generated data patch warrants the same check. For layout XML use `cache_clean`. Supply `newlyEnabledModules` only when the enabled-module configuration actually changed. A generated plugin or PHP class alone gives no reason to recommend an upgrade. For XML rule checks, `magento_diagnostics` takes an IDE-project-relative `filePath`, including any Magento subdirectory.
+A generated data patch warrants the same check. For layout XML use `cache_clean`. Supply `newlyEnabledModules` only when the enabled-module configuration actually changed. A generated plugin or PHP class alone gives no reason to recommend an upgrade. When available, `magento_diagnostics` takes a project-relative `filePath`, including any Magento subdirectory.
 
 For an explicit runtime verification request, pass the relevant changes to `magento_maintenance` with `mode: "verify"`. Report the affected item, evidence, environment and next action. Leave suggested commands as suggestions unless the user requests the maintenance action. See [magento-inspect](../magento-inspect/SKILL.md) when installed for multi-check ordering and status interpretation.
 

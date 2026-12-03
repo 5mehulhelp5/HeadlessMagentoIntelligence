@@ -62,7 +62,7 @@ impl Tool {
                 &[],
             ),
             Self::Skills => (
-                "Bundled Magento skill help, status (default, read-only), or explicit install. Select skills and project/agents/codex/claude target; customized copies are preserved unless overwrite=true. Installation never edits AGENTS.md or enables missing PHP features. Scaffold skill delivery does not provide scaffolding in HCE.",
+                "Manage bundled Magento skills with help, read-only status, or explicit install. Select skills and a project, agents, Codex, or Claude target. Customized copies are preserved by default.",
                 json!({"mode":{"type":"string"}, "skills":{"type":"array","items":{"type":"string"}},
                     "agentTarget":{"type":"string"}, "overwrite":{"type":"boolean"}}),
                 &[],
