@@ -10,9 +10,24 @@ use std::{
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+const SKILL_BUNDLES: [(&str, &[u8]); 3] = [
+    (
+        "magento-inspect",
+        include_bytes!("../skills/magento-inspect/SKILL.md"),
+    ),
+    (
+        "magento-scaffold",
+        include_bytes!("../skills/magento-scaffold/SKILL.md"),
+    ),
+    (
+        "magento-magerun",
+        include_bytes!("../skills/magento-magerun/SKILL.md"),
+    ),
+];
+
 struct Mcp {
     child: Child,
-    input: ChildStdin,
+    input: Option<ChildStdin>,
     output: BufReader<ChildStdout>,
     id: u64,
 }
@@ -33,15 +48,16 @@ impl Mcp {
         let output = BufReader::new(child.stdout.take().unwrap());
         Self {
             child,
-            input,
+            input: Some(input),
             output,
             id: 100,
         }
     }
 
     fn send(&mut self, data: &str) {
-        writeln!(self.input, "{data}").unwrap();
-        self.input.flush().unwrap();
+        let input = self.input.as_mut().unwrap();
+        writeln!(input, "{data}").unwrap();
+        input.flush().unwrap();
     }
 
     fn receive(&mut self) -> Value {
@@ -98,7 +114,16 @@ impl Mcp {
 
 impl Drop for Mcp {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        drop(self.input.take());
+        // Let the server exit on EOF so instrumented binaries can flush coverage.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while let Ok(None) = self.child.try_wait() {
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
         let _ = self.child.wait();
     }
 }
@@ -165,7 +190,7 @@ fn stdio_replays_pinned_hce_module_contract() {
     let legacy_tools = samples["tools_list"]["reply"]["result"]["tools"]
         .as_array()
         .unwrap();
-    assert_eq!(advertised.len(), 4);
+    assert_eq!(advertised.len(), 5);
     for tool in advertised {
         let legacy = legacy_tools
             .iter()
@@ -224,6 +249,384 @@ fn stdio_replays_pinned_hce_module_contract() {
         }
         assert_eq!(actual, baseline, "{name}");
     }
+}
+
+#[test]
+fn stdio_discovers_skills_and_keeps_help_and_status_read_only() {
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let mut server = Mcp::start(project.path(), state.path());
+    server.initialize();
+
+    let samples: Value =
+        serde_json::from_str(include_str!("fixtures/hce-release-contract.json")).unwrap();
+    let legacy = &samples["tools_list"]["reply"]["result"]["tools"];
+    let definition = |tools: &Value| {
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "magento_skills")
+            .cloned()
+    };
+    let tools = server.request("tools/list", json!({}));
+    assert_eq!(
+        definition(&tools["result"]["tools"]).expect("Rust skills definition")["inputSchema"],
+        definition(legacy).expect("captured skills definition")["inputSchema"],
+    );
+    let catalog = server.call("magento_intelligence", json!({}));
+    assert!(catalog.contains("- magento_skills (direct):"), "{catalog}");
+    let help = server.call(
+        "magento_skills",
+        json!({"mode":"help","agentTarget":"unused"}),
+    );
+    assert!(help.contains("mode=install"), "{help}");
+    assert!(help.contains("AGENTS.md"), "{help}");
+    let status = server.call("magento_skills", json!({}));
+    assert!(status.starts_with("Magento agent skills status (read-only)\n"));
+    for (name, _) in SKILL_BUNDLES {
+        assert!(status.contains(&format!("{name}: missing")), "{status}");
+    }
+    assert_eq!(
+        server.call(
+            "magento_skills",
+            json!({"mode":"status","skills":["magento-inspect"],"overwrite":true}),
+        ),
+        status,
+    );
+    assert_eq!(fs::read_dir(project.path()).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(state.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn stdio_skill_guidance_uses_rust_capability_discovery() {
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let mut server = Mcp::start(project.path(), state.path());
+    server.initialize();
+
+    let tools = server.request("tools/list", json!({}));
+    let description = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "magento_skills")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap();
+    let help = server.call("magento_skills", json!({"mode":"help"}));
+    let installed = server.call(
+        "magento_skills",
+        json!({"mode":"install","skills":["magento-inspect","magento-magerun","magento-scaffold"]}),
+    );
+    assert!(installed.contains("Skill installation result: success"));
+    let inspect =
+        fs::read_to_string(project.path().join("skills/magento-inspect/SKILL.md")).unwrap();
+    assert!(inspect.contains("When the server advertises `magento_maintenance`"));
+    let mut guidance = vec![description.to_owned(), help, installed];
+    for (name, _) in SKILL_BUNDLES {
+        let guide = project.path().join("skills").join(name).join("SKILL.md");
+        guidance.push(fs::read_to_string(guide).unwrap());
+    }
+
+    for text in guidance {
+        let lower = text.to_ascii_lowercase();
+        for legacy in [
+            "hce",
+            "intellij",
+            "webstorm",
+            "phpstorm",
+            "jetbrains",
+            "execute_tool",
+            "wait-for-highwatermark",
+        ] {
+            assert!(!lower.contains(legacy), "Unexpected {legacy} in {text}");
+        }
+    }
+}
+
+#[test]
+fn stdio_installs_exact_skill_bundles_into_each_target() {
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let canonical_project = project.path().canonicalize().unwrap();
+    let rules = b"# Local project instructions\r\nKeep this file.\r\n";
+    fs::write(project.path().join("AGENTS.md"), rules).unwrap();
+    fs::create_dir(project.path().join("src")).unwrap();
+    let mut server = Mcp::start(project.path(), state.path());
+    server.initialize();
+    let configured = server.configure();
+    assert_eq!(configured["status"], "ok");
+    let settings = PathBuf::from(configured["settingsFile"].as_str().unwrap());
+    let original_settings = fs::read(&settings).unwrap();
+
+    for (target, folder) in [
+        ("project", "skills"),
+        ("agents", ".agents/skills"),
+        ("codex", ".codex/skills"),
+        ("claude", ".claude/skills"),
+    ] {
+        let args = json!({
+            "mode":"install",
+            "skills":["magento-inspect","magento-magerun","magento-scaffold","magento-inspect"],
+            "agentTarget":target,
+        });
+        let installed = server.call("magento_skills", args.clone());
+        assert!(
+            installed.contains("Skill installation result: success"),
+            "{installed}"
+        );
+        let timestamp = std::time::UNIX_EPOCH + Duration::from_secs(60);
+        for (name, contents) in SKILL_BUNDLES {
+            let relative = format!("{folder}/{name}/SKILL.md");
+            let path = canonical_project.join(&relative);
+            assert_eq!(fs::read(&path).unwrap(), contents);
+            let row = format!("{name}: installed — {}", path.display());
+            assert_eq!(installed.lines().filter(|line| *line == row).count(), 1);
+            assert!(
+                installed.contains(&format!("[{name}]({relative})")),
+                "{installed}"
+            );
+            fs::File::open(&path)
+                .unwrap()
+                .set_modified(timestamp)
+                .unwrap();
+        }
+        let unchanged = server.call("magento_skills", args);
+        let status = server.call("magento_skills", json!({"agentTarget":target}));
+        for (name, _) in SKILL_BUNDLES {
+            let path = canonical_project.join(folder).join(name).join("SKILL.md");
+            assert!(
+                unchanged.contains(&format!("{name}: unchanged")),
+                "{unchanged}"
+            );
+            assert!(status.contains(&format!("{name}: identical")), "{status}");
+            assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), timestamp);
+        }
+    }
+    assert_eq!(fs::read(project.path().join("AGENTS.md")).unwrap(), rules);
+    assert_eq!(fs::read(settings).unwrap(), original_settings);
+    assert_eq!(fs::read_dir(project.path().join("src")).unwrap().count(), 0);
+    assert!(!state.path().join("index-v1").exists());
+}
+
+#[test]
+fn stdio_preserves_custom_skills_until_explicit_overwrite() {
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let custom = project.path().join("skills/magento-magerun/SKILL.md");
+    fs::create_dir_all(custom.parent().unwrap()).unwrap();
+    fs::write(&custom, b"Team-specific instructions").unwrap();
+    let mut server = Mcp::start(project.path(), state.path());
+    server.initialize();
+
+    let status = server.call("magento_skills", json!({}));
+    assert!(status.contains("magento-magerun: different"), "{status}");
+    let mut customized = SKILL_BUNDLES[2].1.to_vec();
+    customized[0] = b'#';
+    fs::write(&custom, &customized).unwrap();
+    let mut args = json!({"mode":"install","skills":["magento-inspect","magento-magerun"]});
+    let blocked = server.call("magento_skills", args.clone());
+    assert!(blocked.contains("Customized skill preserved"), "{blocked}");
+    assert_eq!(fs::read(&custom).unwrap(), customized);
+    assert!(!project.path().join("skills/magento-inspect").exists());
+
+    args["overwrite"] = json!(true);
+    let replaced = server.call("magento_skills", args);
+    assert!(replaced.contains("magento-magerun: updated"), "{replaced}");
+    assert!(
+        replaced.contains("magento-inspect: installed"),
+        "{replaced}"
+    );
+    assert_eq!(fs::read(custom).unwrap(), SKILL_BUNDLES[2].1);
+    assert!(!project.path().join("AGENTS.md").exists());
+    assert_eq!(fs::read_dir(state.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn stdio_concurrent_skill_installs_leave_one_intact_bundle() {
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let mut first = Mcp::start(project.path(), state.path());
+    let mut second = Mcp::start(project.path(), state.path());
+    first.initialize();
+    second.initialize();
+    let start = std::sync::Barrier::new(2);
+    let install = |mut server: Mcp| {
+        start.wait();
+        server.call(
+            "magento_skills",
+            json!({"mode":"install","skills":["magento-inspect"]}),
+        )
+    };
+    let (a, b) = thread::scope(|scope| {
+        let a = scope.spawn(|| install(first));
+        let b = scope.spawn(|| install(second));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    for reply in [&a, &b] {
+        assert!(
+            reply.contains("Skill installation result: success"),
+            "{reply}"
+        );
+    }
+    let installed = [&a, &b]
+        .into_iter()
+        .filter(|reply| reply.contains("magento-inspect: installed"))
+        .count();
+    let unchanged = [&a, &b]
+        .into_iter()
+        .filter(|reply| reply.contains("magento-inspect: unchanged"))
+        .count();
+    assert_eq!((installed, unchanged), (1, 1), "{a}\n{b}");
+    let folder = project.path().join("skills/magento-inspect");
+    let contents = fs::read(folder.join("SKILL.md")).unwrap();
+    assert_eq!(contents, SKILL_BUNDLES[0].1);
+    assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
+}
+
+#[test]
+fn stdio_rejects_invalid_skill_requests_before_installation() {
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let mut server = Mcp::start(project.path(), state.path());
+    server.initialize();
+    for (args, expected) in [
+        (json!({"mode":"preview"}), "Unknown mode 'preview'"),
+        (json!({"mode":"install"}), "non-empty skills array"),
+        (
+            json!({"mode":"install","skills":[]}),
+            "non-empty skills array",
+        ),
+        (
+            json!({"mode":"install","skills":["magento-inspect","../../outside"]}),
+            "Unknown skill '../../outside'",
+        ),
+        (
+            json!({"mode":"install","skills":["magento-inspect"],"agentTarget":"../outside"}),
+            "Unknown agentTarget '../outside'",
+        ),
+    ] {
+        let response = server.call("magento_skills", args);
+        assert!(response.starts_with("Result: error\n"), "{response}");
+        assert!(response.contains(expected), "{response}");
+    }
+    for args in [
+        json!({"mode":"install","skills":"magento-inspect"}),
+        json!({"mode":"install","skills":["magento-inspect",1]}),
+        json!({"mode":"install","skills":["magento-inspect"],"overwrite":null}),
+    ] {
+        let response = server.request(
+            "tools/call",
+            json!({"name":"magento_skills","arguments":args}),
+        );
+        assert_eq!(response["result"]["isError"], true, "{response}");
+    }
+    let unexpected = server.request(
+        "tools/call",
+        json!({"name":"magento_skills","arguments":{"projectPath":"another-project"}}),
+    );
+    assert_eq!(unexpected["error"]["code"], -32602);
+    assert_eq!(fs::read_dir(project.path()).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(state.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn stdio_checks_every_skill_destination_before_writing() {
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let blocked = project.path().join("skills/magento-magerun");
+    fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+    fs::write(&blocked, b"an existing file").unwrap();
+    let mut server = Mcp::start(project.path(), state.path());
+    server.initialize();
+    let args = json!({"mode":"install","skills":["magento-inspect","magento-magerun"]});
+    let response = server.call("magento_skills", args.clone());
+    assert!(response.contains("parent is not a directory"), "{response}");
+    assert!(!project.path().join("skills/magento-inspect").exists());
+
+    fs::remove_file(&blocked).unwrap();
+    fs::create_dir_all(blocked.join("SKILL.md")).unwrap();
+    let response = server.call("magento_skills", args);
+    assert!(
+        response.contains("destination is not a regular file"),
+        "{response}"
+    );
+    assert!(!project.path().join("skills/magento-inspect").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn stdio_rejects_symlinked_skill_destinations_even_with_overwrite() {
+    use std::os::unix::fs::symlink;
+
+    let project = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let mut server = Mcp::start(project.path(), state.path());
+    server.initialize();
+    let mut args = json!({"mode":"install","skills":["magento-inspect"],"agentTarget":"agents","overwrite":true});
+    symlink(outside.path(), project.path().join(".agents")).unwrap();
+    let response = server.call("magento_skills", args.clone());
+    assert!(response.contains("symbolic links"), "{response}");
+
+    let outside_file = outside.path().join("outside.md");
+    fs::write(&outside_file, b"outside instructions").unwrap();
+    let path = project
+        .path()
+        .join(".codex/skills/magento-inspect/SKILL.md");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    symlink(&outside_file, &path).unwrap();
+    args["agentTarget"] = json!("codex");
+    let response = server.call("magento_skills", args);
+    assert!(response.contains("symbolic links"), "{response}");
+    assert_eq!(fs::read(outside_file).unwrap(), b"outside instructions");
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn stdio_reports_partial_skill_install_and_retains_successful_writes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let unwritable = project.path().join("skills/magento-magerun");
+    fs::create_dir_all(&unwritable).unwrap();
+    let mut server = Mcp::start(project.path(), state.path());
+    server.initialize();
+    let args = json!({"mode":"install","skills":["magento-inspect","magento-magerun"]});
+
+    fs::set_permissions(&unwritable, fs::Permissions::from_mode(0o500)).unwrap();
+    let response = server.call("magento_skills", args.clone());
+    fs::set_permissions(&unwritable, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        response.contains("magento-inspect: installed"),
+        "{response}"
+    );
+    assert!(response.contains("magento-magerun: error"), "{response}");
+    assert!(
+        response.contains("incomplete; successful writes above were retained"),
+        "{response}"
+    );
+    assert!(
+        project
+            .path()
+            .join("skills/magento-inspect/SKILL.md")
+            .is_file()
+    );
+    assert_eq!(fs::read_dir(&unwritable).unwrap().count(), 0);
+
+    let retried = server.call("magento_skills", args);
+    assert!(retried.contains("magento-inspect: unchanged"), "{retried}");
+    assert!(retried.contains("magento-magerun: installed"), "{retried}");
+    assert!(
+        retried.contains("Skill installation result: success"),
+        "{retried}"
+    );
 }
 
 #[test]
