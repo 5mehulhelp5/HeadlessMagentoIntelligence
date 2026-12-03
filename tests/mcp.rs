@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsStr,
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -39,16 +40,23 @@ struct Mcp {
 
 impl Mcp {
     fn start(project: &Path, state: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_magento-intelligence"))
+        Self::start_with_path(project, state, None)
+    }
+
+    fn start_with_path(project: &Path, state: &Path, path: Option<&OsStr>) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_magento-intelligence"));
+        command
             .arg("serve")
             .arg("--project")
             .arg(project)
             .arg("--state-dir")
             .arg(state)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stdout(Stdio::piped());
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
+        let mut child = command.spawn().unwrap();
         let input = child.stdin.take().unwrap();
         let output = BufReader::new(child.stdout.take().unwrap());
         Self {
@@ -122,6 +130,10 @@ impl Mcp {
             json!({"mode":"check","filePath":path}),
         )
     }
+
+    fn cli_environment(&mut self) -> Value {
+        self.json("describe_magento_cli_environment", json!({}))
+    }
 }
 
 impl Drop for Mcp {
@@ -158,6 +170,27 @@ fn write_file(project: &Path, path: &str, contents: impl AsRef<[u8]>) -> PathBuf
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, contents).unwrap();
     path
+}
+
+#[cfg(unix)]
+fn write_executable(project: &Path, path: &str, contents: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = write_file(project, path, contents);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn ddev_description(reply: &Value) -> Value {
+    let description = reply["description"].as_str().unwrap();
+    let (_, ddev) = description
+        .split_once("\nDDEV configuration: ")
+        .expect(description);
+    let (_, json) = ddev.split_once('\n').unwrap();
+    serde_json::Deserializer::from_str(json)
+        .into_iter()
+        .next()
+        .unwrap()
+        .unwrap()
 }
 
 fn await_reply(mut query: impl FnMut() -> Value, mut matches: impl FnMut(&Value) -> bool) -> Value {
@@ -209,7 +242,7 @@ fn stdio_replays_pinned_hce_module_contract() {
     let legacy_tools = samples["tools_list"]["reply"]["result"]["tools"]
         .as_array()
         .unwrap();
-    assert_eq!(advertised.len(), 6);
+    assert_eq!(advertised.len(), 7);
     for tool in advertised {
         let legacy = legacy_tools
             .iter()
@@ -268,6 +301,572 @@ fn stdio_replays_pinned_hce_module_contract() {
         }
         assert_eq!(actual, baseline, "{name}");
     }
+}
+
+#[test]
+fn stdio_advertises_read_only_cli_discovery_and_checks_project_settings() {
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    let mut server = Mcp::start(project.path(), state.path());
+    server.initialize();
+    let tools = server.request("tools/list", json!({}));
+    let tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "describe_magento_cli_environment")
+        .expect("CLI environment tool listed");
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool["inputSchema"]["properties"], json!({}));
+    assert!(
+        server
+            .call("magento_intelligence", json!({}))
+            .contains("- describe_magento_cli_environment (direct):")
+    );
+    assert_eq!(server.cli_environment()["status"], "disabled");
+    let configured = server.configure();
+    let settings = PathBuf::from(configured["settingsFile"].as_str().unwrap());
+    let before = fs::read(&settings).unwrap();
+    let result = server.cli_environment();
+    assert_eq!(result["status"], "ok");
+    assert_eq!(result["successful"], true);
+    assert_eq!(result["projectPath"], json!(root));
+    assert_eq!(result["magentoPath"], json!(root.join("src")));
+    assert_eq!(result["configurationRevision"], 1);
+    assert_eq!(result["configurationWritten"], false);
+    assert_eq!(result["runtimeProbed"], false);
+    assert!(
+        result["description"]
+            .as_str()
+            .unwrap()
+            .contains("No project-local CLI wrappers")
+    );
+    assert_eq!(fs::read(&settings).unwrap(), before);
+    assert!(!state.path().join("index-v1").exists());
+    let mut unconfigured: Value = serde_json::from_slice(&before).unwrap();
+    unconfigured["magentoPath"] = Value::Null;
+    fs::write(&settings, serde_json::to_vec(&unconfigured).unwrap()).unwrap();
+    assert_eq!(server.cli_environment()["status"], "unconfigured");
+    fs::write(&settings, &before).unwrap();
+    fs::rename(root.join("src"), root.join("renamed")).unwrap();
+    assert_eq!(server.cli_environment()["status"], "invalid_configuration");
+    fs::write(settings, b"{").unwrap();
+    assert_eq!(server.cli_environment()["status"], "invalid_configuration");
+}
+
+#[cfg(unix)]
+#[test]
+fn stdio_prefers_nearest_compose_wrappers_and_reports_their_own_cwd() {
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    let marker = root.join("executed");
+    let script = format!("#!/bin/sh\n: > '{}'\n", marker.display());
+    write_file(&root, "compose.yaml", "services: {}\n");
+    let compose = write_file(&root, "apps/shop/docker-compose.yml", "services: {}\n");
+    for path in [
+        "bin/magento",
+        "apps/shop/bin/magento",
+        "apps/shop/tools/grunt",
+        "apps/shop/src/bin/magento",
+        "apps/shop/src/bin/cli",
+        "apps/shop/src/bin/restart",
+        "apps/shop/src/bin/z-custom",
+        "apps/shop/src/with space/php",
+        "apps/shop/src/bin/.private",
+    ] {
+        write_executable(&root, path, &script);
+    }
+    write_file(&root, "apps/shop/src/bin/composer", &script);
+    write_file(&root, "apps/shop/src/vendor/bin/magerun2.phar", &script);
+    for name in ["n98-magerun2", "n98-magerun2.phar", "magerun"] {
+        write_file(&root, &format!("apps/shop/src/bin/{name}"), &script);
+    }
+    let mut server = Mcp::start(project.path(), state.path());
+    server.initialize();
+    let configured = server.json(
+        "configure_magento_project",
+        json!({
+            "action":"configure","enabled":true,"magentoPath":"apps/shop/src",
+            "cliToolCandidates":["bin/magento","with space/php","apps/shop/tools/grunt","apps/shop/src/bin/cli"]
+        }),
+    );
+    assert_eq!(configured["status"], "ok");
+    let reply = server.cli_environment();
+    let description = reply["description"].as_str().unwrap();
+    assert!(
+        description.contains("Search roots: apps/shop, apps/shop/src"),
+        "{reply}"
+    );
+    assert!(
+        description.contains(
+            "./apps/shop/bin/magento\n  type: Magento CLI wrapper\n  selection: preferred"
+        ),
+        "{reply}"
+    );
+    assert!(
+        description.contains("fallback for ./apps/shop/bin/magento"),
+        "{reply}"
+    );
+    assert!(description.contains(&format!(
+        "working directory: {}",
+        root.join("apps/shop/src").display()
+    )));
+    assert!(
+        description.contains("example: './with space/php' -v"),
+        "{reply}"
+    );
+    assert!(
+        description.contains("./apps/shop/src/vendor/bin/magerun2.phar"),
+        "{reply}"
+    );
+    assert!(!description.contains("\n./bin/magento\n"));
+    assert!(description.contains("fallback for ./apps/shop/src/bin/n98-magerun2"));
+    for example in [
+        "example: ./tools/grunt less:THEMENAME",
+        "example: ./bin/cli list",
+        "example: ./bin/restart",
+        "type: project wrapper",
+        "may be Magento 1",
+    ] {
+        assert!(description.contains(example), "{example}\n{description}");
+    }
+    assert!(!description.contains("\n./apps/shop/src/bin/composer\n"));
+    assert!(!description.contains(".private"));
+    assert_eq!(reply["runtimeProbed"], false);
+    assert!(!marker.exists());
+
+    fs::remove_file(compose).unwrap();
+    fs::remove_file(root.join("compose.yaml")).unwrap();
+    write_executable(&root, "apps/shop/src/bin/composer", &script);
+    let reply = server.cli_environment();
+    let description = reply["description"].as_str().unwrap();
+    assert!(
+        description.contains("Search roots: apps/shop/src"),
+        "{reply}"
+    );
+    assert!(!description.contains("fallback for ./apps/shop/bin/magento"));
+    assert!(description.contains("example: ./bin/composer install"));
+}
+
+#[cfg(unix)]
+#[test]
+fn stdio_reports_the_cli_wrapper_limit() {
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    for index in 0..102 {
+        write_executable(
+            project.path(),
+            &format!("src/bin/wrapper-{index:03}"),
+            "#!/bin/sh\n",
+        );
+    }
+    let mut server = Mcp::start(project.path(), state.path());
+    server.initialize();
+    assert_eq!(server.configure()["status"], "ok");
+    let reply = server.cli_environment();
+    let description = reply["description"].as_str().unwrap();
+    assert_eq!(
+        description
+            .lines()
+            .filter(|line| line.starts_with("./src/bin/wrapper-"))
+            .count(),
+        100
+    );
+    assert!(description.contains("2 additional scripts omitted."));
+}
+
+#[cfg(unix)]
+#[test]
+fn stdio_cli_discovery_stays_within_the_project_boundary() {
+    use std::os::unix::fs::symlink;
+    let sandbox = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let base = sandbox.path().canonicalize().unwrap();
+    let project = base.join("project");
+    fs::create_dir_all(project.join("src/bin")).unwrap();
+    let outside = write_executable(&base, "outside/bin/magento", "#!/bin/sh\nexit 0");
+    let compose = write_file(&base, "compose.yaml", "services: {}");
+    write_file(&base, ".ddev/config.yaml", "name: outside");
+    symlink(outside, project.join("src/bin/magento")).unwrap();
+    symlink(compose, project.join("compose.yaml")).unwrap();
+    let inside_config = write_file(&project, "src/config.yaml", "name: inside\n");
+    let outside_ddev = base.join("outside/.ddev");
+    fs::create_dir(&outside_ddev).unwrap();
+    symlink(inside_config, outside_ddev.join("config.yaml")).unwrap();
+    symlink(outside_ddev, project.join(".ddev")).unwrap();
+    let mut server = Mcp::start(&project, state.path());
+    server.initialize();
+    assert_eq!(server.configure()["status"], "ok");
+    let reply = server.cli_environment();
+    let description = reply["description"].as_str().unwrap();
+    assert!(description.contains("Search roots: src"), "{reply}");
+    assert!(
+        description.contains("No project-local CLI wrappers"),
+        "{reply}"
+    );
+    assert!(!description.contains("DDEV configuration"));
+}
+
+#[cfg(unix)]
+#[test]
+fn stdio_reports_ddev_overrides_invocation_and_sources_without_probing() {
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    let marker = root.join("ddev-executed");
+    let launch = write_executable(
+        &root,
+        "local tools/ddev",
+        &format!("#!/bin/sh\n: > '{}'\n", marker.display()),
+    );
+    let base = write_file(
+        &root,
+        ".ddev/config.yaml",
+        "name: base\ntype: magento2\ndocroot: src/pub\ncomposer_root: src\nphp_version: 8.3\nnodejs_version: 20\nworking_dir: {web: /old, db: /db}\ndatabase: {type: mariadb, version: '10.11'}\nweb_environment: [PRIVATE_TOKEN=never-export]\n",
+    );
+    let local = write_file(
+        &root,
+        ".ddev/config.10-local.yml",
+        "name: shop-local\nworking_dir: {web: '/var/www/html/src with spaces'}\nno_project_mount: false\n",
+    );
+    let last = write_file(
+        &root,
+        ".ddev/config.20-team.yaml",
+        "working_dir: {db: null}\nwebserver_type: nginx-fpm\n",
+    );
+    let path = launch.parent().unwrap();
+    let mut server = Mcp::start_with_path(project.path(), state.path(), Some(path.as_os_str()));
+    server.initialize();
+    assert_eq!(server.configure()["status"], "ok");
+
+    let reply = server.cli_environment();
+    let ddev = ddev_description(&reply);
+    assert_eq!(ddev["status"], "configured");
+    assert_eq!(ddev["cwd"], json!(root.join("src")));
+    assert_eq!(ddev["projectRoot"], json!(root));
+    assert_eq!(ddev["configuration"]["files"], json!([base, local, last]));
+    assert_eq!(
+        ddev["configuration"]["sources"]["working_dir.web"],
+        json!(local)
+    );
+    let settings = &ddev["configuration"]["settings"];
+    assert_eq!(settings["php_version"], "8.3");
+    assert_eq!(settings["nodejs_version"], "20");
+    assert_eq!(settings["database.version"], "10.11");
+    assert_eq!(settings["composer_root"], "src");
+    assert_eq!(settings["no_project_mount"], false);
+    assert!(settings.get("working_dir.db").is_none());
+    assert_eq!(
+        ddev["execPrefix"],
+        json!([
+            launch,
+            "exec",
+            "--raw",
+            "--service=web",
+            "--project=shop-local",
+            "--dir=/var/www/html/src with spaces",
+            "--"
+        ])
+    );
+    assert!(
+        ddev["terminalGuidance"]["command"]
+            .as_str()
+            .unwrap()
+            .contains("'--dir=/var/www/html/src with spaces'")
+    );
+    assert_eq!(ddev["runtimeProbed"], false);
+    assert!(!reply.to_string().contains("never-export"));
+    assert!(!marker.exists());
+
+    fs::write(&local, "name: changed-project\nworking_dir: null\n").unwrap();
+    let changed = ddev_description(&server.cli_environment());
+    assert_eq!(
+        changed["configuration"]["settings"]["name"],
+        "changed-project"
+    );
+    assert_eq!(
+        changed["execPrefix"],
+        json!([
+            launch,
+            "exec",
+            "--raw",
+            "--service=web",
+            "--project=changed-project",
+            "--"
+        ])
+    );
+    write_file(&root, "src/.ddev/config.yaml", "name: nearest\n");
+    let nearest = ddev_description(&server.cli_environment());
+    assert_eq!(nearest["projectRoot"], json!(root.join("src")));
+    assert_eq!(nearest["configuration"]["settings"]["name"], "nearest");
+}
+
+#[test]
+fn stdio_reports_invalid_ddev_configuration_without_leaking_values() {
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    fs::create_dir(project.path().join("src")).unwrap();
+    write_file(project.path(), ".ddev/config.yaml", "name: base\n");
+    let override_file = write_file(project.path(), ".ddev/config.local.yaml", "");
+    let mut server = Mcp::start_with_path(project.path(), state.path(), Some(OsStr::new("")));
+    server.initialize();
+    assert_eq!(server.configure()["status"], "ok");
+    let configured = ddev_description(&server.cli_environment());
+    assert_eq!(configured["status"], "missing_launcher");
+    assert_eq!(configured["execPrefix"][0], "ddev");
+    for invalid in [
+        "name: [malformed-private-value",
+        "- malformed-private-value",
+        "name: one\nname: malformed-private-value",
+        "name: !malformed-private-value hello",
+        "base: &options {name: malformed-private-value}\n<<: *options",
+        "<<: {name: malformed-private-value}",
+        "working_dir: {<<: {web: malformed-private-value}}",
+        "working_dir: true",
+        "name: false",
+        "no_project_mount: 'false'",
+        "name: one\n---\nname: malformed-private-value",
+        "name: \"malformed-private-value\\nnew-line\"",
+    ] {
+        fs::write(&override_file, invalid).unwrap();
+        let reply = server.cli_environment();
+        let ddev = ddev_description(&reply);
+        assert_eq!(reply["status"], "ok");
+        assert_eq!(ddev["status"], "invalid_configuration", "{invalid}");
+        assert_eq!(ddev["configuration"]["status"], "invalid_configuration");
+        assert!(ddev.get("execPrefix").is_none());
+        assert!(!reply.to_string().contains("malformed-private-value"));
+    }
+    for yaml in [
+        format!(
+            "name: base\nignored: {}null{}\n",
+            "[".repeat(65),
+            "]".repeat(65)
+        ),
+        format!("name: base\nignored: [{}]\n", "0,".repeat(33_000)),
+    ] {
+        fs::write(&override_file, yaml).unwrap();
+        assert_eq!(
+            ddev_description(&server.cli_environment())["status"],
+            "invalid_configuration"
+        );
+    }
+    fs::write(override_file, "name: !!str 123\n").unwrap();
+    assert_eq!(
+        ddev_description(&server.cli_environment())["configuration"]["settings"]["name"],
+        "123"
+    );
+}
+
+#[test]
+fn stdio_reports_project_ddev_commands_and_registration_order() {
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let root = project.path();
+    fs::create_dir(root.join("src")).unwrap();
+    write_file(root, ".ddev/config.yaml", "name: shop\ntype: magento2\n");
+    for (path, body) in [
+        (
+            "host/a-audit",
+            "## Description: audit the project\n## Usage: audit [args]\n",
+        ),
+        (
+            "web/a-integration",
+            "## Usage: run <suite>\n## Description: first\n## Description: 'Run integration tests'\n## Example: ddev run 'a b'\\nddev run smoke\n## Aliases: tests, t\n## OSTypes: linux,darwin\n## HostBinaryExists: php\n## DBTypes: mysql\ntouch executed\n",
+        ),
+        ("web/b-duplicate", "## Usage: -j run [args]\n"),
+        ("web/c-other", "## Aliases: tests, other, --long\n"),
+        ("web/d-drupal", "## ProjectTypes: drupal11\n"),
+        ("web/e-crlf", "## Description: skipped\r\n"),
+        ("web/f-usage-flag", "## Usage: -x value unused\n"),
+        ("web/g-empty", "## Usage: \n"),
+        ("web/h-double-dash", "## Usage: -- ignored\n"),
+        ("web/.hidden", ""),
+        ("web/README.txt", ""),
+        ("web/example.example", ""),
+        ("worker/a-integration", "## Description: shadowed\n"),
+    ] {
+        write_file(root, &format!(".ddev/commands/{path}"), body);
+    }
+    fs::create_dir_all(root.join(".ddev/commands/web/subdirectory")).unwrap();
+    fs::create_dir_all(root.join(".ddev/commands/.hidden-service")).unwrap();
+    write_file(root, ".ddev/commands/not-a-service", "");
+    let mut server = Mcp::start_with_path(project.path(), state.path(), Some(OsStr::new("")));
+    server.initialize();
+    assert_eq!(server.configure()["status"], "ok");
+    let reply = server.cli_environment();
+    let ddev = ddev_description(&reply);
+    let report = &ddev["projectCommands"];
+    let commands = report["commands"].as_array().unwrap();
+    assert_eq!(
+        commands
+            .iter()
+            .map(|cmd| cmd["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["a-audit", "a-integration", "c-other"]
+    );
+    assert_eq!(commands[0]["runsOn"], "host");
+    assert_eq!(commands[1]["service"], "web");
+    assert_eq!(commands[1]["runsOn"], "container");
+    assert_eq!(commands[1]["path"], ".ddev/commands/web/a-integration");
+    assert_eq!(commands[1]["description"], "Run integration tests");
+    assert_eq!(commands[1]["invocation"], "ddev run");
+    assert_eq!(commands[1]["usage"], "run <suite>");
+    assert_eq!(commands[1]["aliases"], json!(["tests", "t"]));
+    assert_eq!(commands[1]["example"], "ddev run 'a b'\nddev run smoke");
+    assert_eq!(
+        commands[1]["unevaluatedConditions"],
+        json!({"OSTypes":"linux,darwin","HostBinaryExists":"php","DBTypes":"mysql"})
+    );
+    assert_eq!(commands[2]["aliases"], json!(["other"]));
+    assert_eq!(report["truncated"], false);
+    for skipped in [
+        "b-duplicate",
+        "CRLF",
+        "alias 'tests'",
+        "starts with '-'",
+        "g-empty",
+        "h-double-dash",
+    ] {
+        assert!(report["skipped"].to_string().contains(skipped), "{report}");
+    }
+    assert!(!root.join("src/executed").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn stdio_rejects_outside_ddev_overrides_and_command_paths() {
+    use std::os::unix::fs::symlink;
+    let project = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let root = project.path();
+    fs::create_dir(root.join("src")).unwrap();
+    write_file(root, ".ddev/config.yaml", "name: shop\n");
+    let protected = write_file(outside.path(), "config.yaml", "name: not-in-project\n");
+    let override_path = root.join(".ddev/config.external.yaml");
+    symlink(protected, &override_path).unwrap();
+    let mut server = Mcp::start_with_path(project.path(), state.path(), Some(OsStr::new("")));
+    server.initialize();
+    assert_eq!(server.configure()["status"], "ok");
+    let reply = server.cli_environment();
+    assert_eq!(ddev_description(&reply)["status"], "invalid_configuration");
+    assert!(!reply.to_string().contains("not-in-project"));
+    fs::remove_file(override_path).unwrap();
+
+    fs::create_dir_all(root.join(".ddev/commands/web")).unwrap();
+    let protected = write_file(
+        outside.path(),
+        "command",
+        "## Description: private-command\n",
+    );
+    symlink(protected, root.join(".ddev/commands/web/outside")).unwrap();
+    symlink(outside.path(), root.join(".ddev/commands/outside")).unwrap();
+    let reply = server.cli_environment();
+    let commands = &ddev_description(&reply)["projectCommands"];
+    assert_eq!(commands["commands"], json!([]));
+    assert_eq!(commands["skipped"].as_array().unwrap().len(), 2);
+    assert!(!reply.to_string().contains("private-command"));
+}
+
+#[test]
+fn stdio_respects_ddev_command_byte_budgets_and_directive_line_limits() {
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let root = project.path();
+    fs::create_dir(root.join("src")).unwrap();
+    write_file(root, ".ddev/config.yaml", "name: shop\n");
+    for index in 1..=3 {
+        write_file(
+            root,
+            &format!(".ddev/commands/web/a-oversized-{index}"),
+            "#".repeat(262_145),
+        );
+    }
+    write_file(
+        root,
+        ".ddev/commands/web/b-duplicate",
+        "## Usage: a-oversized-1\n",
+    );
+    let long_line = "#".repeat(65_536);
+    write_file(
+        root,
+        ".ddev/commands/web/c-long",
+        format!("## Usage: discarded\n{long_line}\n"),
+    );
+    write_file(
+        root,
+        ".ddev/commands/web/d-over-budget",
+        "#".repeat(262_145),
+    );
+    let mut server = Mcp::start_with_path(project.path(), state.path(), Some(OsStr::new("")));
+    server.initialize();
+    assert_eq!(server.configure()["status"], "ok");
+    let ddev = ddev_description(&server.cli_environment());
+    let report = &ddev["projectCommands"];
+    assert_eq!(report["truncated"], true);
+    let commands = report["commands"].as_array().unwrap();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0]["invocation"], "ddev c-long");
+    assert!(report["skipped"].to_string().contains("a-oversized-1"));
+    assert!(report["skipped"].to_string().contains("b-duplicate"));
+}
+
+#[test]
+fn stdio_bounds_ddev_files_and_reports_incomplete_command_discovery() {
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let root = project.path();
+    fs::create_dir(root.join("src")).unwrap();
+    write_file(root, ".ddev/config.yaml", "name: shop\n");
+    for index in 0..101 {
+        write_file(
+            root,
+            &format!(".ddev/commands/web/command-{index:03}"),
+            "#!/bin/sh\n",
+        );
+    }
+    let mut server = Mcp::start_with_path(project.path(), state.path(), Some(OsStr::new("")));
+    server.initialize();
+    assert_eq!(server.configure()["status"], "ok");
+    let ddev = ddev_description(&server.cli_environment());
+    assert_eq!(ddev["projectCommands"]["truncated"], true);
+    assert_eq!(
+        ddev["projectCommands"]["commands"]
+            .as_array()
+            .unwrap()
+            .len(),
+        100
+    );
+    let oversized = write_file(root, ".ddev/config.large.yaml", "#".repeat(262_145));
+    let ddev = ddev_description(&server.cli_environment());
+    assert_eq!(ddev["status"], "invalid_configuration");
+    assert!(
+        ddev["configuration"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("size")
+    );
+    fs::remove_file(oversized).unwrap();
+    for index in 0..32 {
+        write_file(
+            root,
+            &format!(".ddev/config.{index:02}.yaml"),
+            "# override\n",
+        );
+    }
+    let ddev = ddev_description(&server.cli_environment());
+    assert_eq!(ddev["status"], "invalid_configuration");
+    assert!(
+        ddev["configuration"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("file limit")
+    );
 }
 
 #[test]

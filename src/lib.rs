@@ -1,3 +1,4 @@
+mod cli_environment;
 mod diagnostics;
 mod discovery;
 mod index;

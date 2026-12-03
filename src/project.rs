@@ -23,8 +23,8 @@ pub(crate) struct Settings {
     project_path: PathBuf,
     pub enabled: bool,
     pub magento_path: Option<PathBuf>,
-    cli_tool_candidates: Vec<String>,
-    revision: u64,
+    pub(crate) cli_tool_candidates: Vec<String>,
+    pub(crate) revision: u64,
 }
 
 pub struct Project {
