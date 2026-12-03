@@ -3,7 +3,7 @@ use std::io::{BufRead, Write};
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::{inspect, project::Project};
+use crate::{inspect, project::Project, skills};
 
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -14,13 +14,15 @@ enum Tool {
     Root,
     Inspect,
     Intelligence,
+    Skills,
 }
 
-const TOOLS: [Tool; 4] = [
+const TOOLS: [Tool; 5] = [
     Tool::Configure,
     Tool::Root,
     Tool::Inspect,
     Tool::Intelligence,
+    Tool::Skills,
 ];
 
 impl Tool {
@@ -30,6 +32,7 @@ impl Tool {
             Self::Root => "get_magento_root_path",
             Self::Inspect => "magento_inspect",
             Self::Intelligence => "magento_intelligence",
+            Self::Skills => "magento_skills",
         }
     }
 
@@ -58,6 +61,12 @@ impl Tool {
                 json!({"tool":{"type":"string","description":"Exact tool name to show its full description and argument schema. Omit for the catalog."}}),
                 &[],
             ),
+            Self::Skills => (
+                "Bundled Magento skill help, status (default, read-only), or explicit install. Select skills and project/agents/codex/claude target; customized copies are preserved unless overwrite=true. Installation never edits AGENTS.md or enables missing PHP features. Scaffold skill delivery does not provide scaffolding in HCE.",
+                json!({"mode":{"type":"string"}, "skills":{"type":"array","items":{"type":"string"}},
+                    "agentTarget":{"type":"string"}, "overwrite":{"type":"boolean"}}),
+                &[],
+            ),
         }
     }
 
@@ -72,6 +81,7 @@ impl Tool {
             Self::Configure => project.configure(args).to_string(),
             Self::Root => project.root().to_string(),
             Self::Inspect => inspect::inspect(project, args),
+            Self::Skills => skills::execute(&project.path, args),
             Self::Intelligence => {
                 let name = args["tool"].as_str().unwrap_or_default();
                 if let Some(tool) = TOOLS.into_iter().find(|tool| tool.name() == name) {
@@ -190,7 +200,9 @@ impl Server {
             }
             match properties[*field]["type"].as_str() {
                 Some("boolean") => !value.is_boolean(),
-                Some("array") => !value.is_array(),
+                Some("array") => value.as_array().is_none_or(|items| {
+                    matches!(tool, Tool::Skills) && items.iter().any(|item| !item.is_string())
+                }),
                 _ => !value.is_string(),
             }
         });

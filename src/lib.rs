@@ -3,6 +3,7 @@ mod index;
 mod inspect;
 mod project;
 mod protocol;
+mod skills;
 
 pub use index::{Index, ModuleMatch};
 pub use project::Project;
