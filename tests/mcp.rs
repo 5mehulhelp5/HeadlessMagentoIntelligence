@@ -25,6 +25,11 @@ const SKILL_BUNDLES: [(&str, &[u8]); 3] = [
     ),
 ];
 
+const CACHE_RULE: &str = "CacheableFalseInDefaultLayoutInspection";
+const MODULE_RULE: &str = "ModuleDeclarationInModuleXmlInspection";
+const LAYOUT_PATH: &str = "src/app/code/Acme/Catalog/view/frontend/layout/default.xml";
+const MODULE_PATH: &str = "src/app/code/Acme/Catalog/etc/module.xml";
+
 struct Mcp {
     child: Child,
     input: Option<ChildStdin>,
@@ -110,6 +115,13 @@ impl Mcp {
             json!({"action":"configure","magentoPath":"src","enabled":true}),
         )
     }
+
+    fn diagnostics(&mut self, path: &str) -> Value {
+        self.json(
+            "magento_diagnostics",
+            json!({"mode":"check","filePath":path}),
+        )
+    }
 }
 
 impl Drop for Mcp {
@@ -138,6 +150,13 @@ fn write_module(project: &Path, path: &str, name: &str) -> PathBuf {
     let path = project.join(path).join("etc/module.xml");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, format!("<config><module name='{name}'/></config>")).unwrap();
+    path
+}
+
+fn write_file(project: &Path, path: &str, contents: impl AsRef<[u8]>) -> PathBuf {
+    let path = project.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, contents).unwrap();
     path
 }
 
@@ -190,7 +209,7 @@ fn stdio_replays_pinned_hce_module_contract() {
     let legacy_tools = samples["tools_list"]["reply"]["result"]["tools"]
         .as_array()
         .unwrap();
-    assert_eq!(advertised.len(), 5);
+    assert_eq!(advertised.len(), 6);
     for tool in advertised {
         let legacy = legacy_tools
             .iter()
@@ -206,7 +225,7 @@ fn stdio_replays_pinned_hce_module_contract() {
         assert!(catalog.contains(line), "{catalog}");
     }
     assert!(catalog.contains("- magento_inspect (direct):"));
-    assert!(!catalog.contains("magento_diagnostics"));
+    assert!(catalog.contains("- magento_diagnostics (direct):"));
     let schema = server.call("magento_intelligence", json!({"tool":"magento_inspect"}));
     assert!(schema.contains("Call directly as magento_inspect."));
     let help = server.call("magento_inspect", json!({"mode":"help"}));
@@ -249,6 +268,329 @@ fn stdio_replays_pinned_hce_module_contract() {
         }
         assert_eq!(actual, baseline, "{name}");
     }
+}
+
+#[test]
+fn stdio_advertises_read_only_diagnostics_help_without_project_setup() {
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let mut server = Mcp::start(project.path(), state.path());
+    server.initialize();
+    let tools = server.request("tools/list", json!({}));
+    let tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "magento_diagnostics")
+        .unwrap();
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    let help = server.json("magento_diagnostics", json!({}));
+    assert_eq!(help["tool"], "magento_diagnostics");
+    assert_eq!(help["modes"], json!(["help", "check"]));
+    assert_eq!(help["rules"][0]["ruleId"], MODULE_RULE);
+    assert_eq!(help["rules"][1]["ruleId"], CACHE_RULE);
+    assert_eq!(help["limits"]["fileBytes"], 1_048_576);
+    assert_eq!(help["limits"]["xmlNodes"], 50_000);
+    assert_eq!(help["limits"]["collectedFindings"], 1_000);
+    assert_eq!(server.diagnostics(LAYOUT_PATH)["status"], "disabled");
+    assert!(!state.path().join("settings").exists());
+    assert!(!state.path().join("index-v1").exists());
+}
+
+#[test]
+fn stdio_replays_vendor_diagnostic_replies_without_opening_an_index() {
+    let samples: Value =
+        serde_json::from_str(include_str!("fixtures/hce-release-contract.json")).unwrap();
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let mut server = Mcp::start(project.path(), state.path());
+    server.initialize();
+    for (sample, xml) in [
+        (
+            "vendor_diagnostics",
+            "<page><body><block name=\"example\" cacheable=\"false\"/></body></page>",
+        ),
+        (
+            "vendor_module_diagnostics",
+            "<config><module name=\"Wrong_Module\"/></config>",
+        ),
+    ] {
+        let captured = &samples[sample];
+        let args = &captured["request"]["params"]["arguments"];
+        let file = write_file(project.path(), args["filePath"].as_str().unwrap(), xml);
+        assert_eq!(server.configure()["status"], "ok");
+        server.send(&captured["request"].to_string());
+        let mut actual: Value = serde_json::from_str(text(&server.receive())).unwrap();
+        let mut expected: Value = serde_json::from_str(text(&captured["reply"])).unwrap();
+        assert!(actual["processedElements"].as_u64().unwrap() > 0);
+        actual.as_object_mut().unwrap().remove("processedElements");
+        expected
+            .as_object_mut()
+            .unwrap()
+            .remove("processedElements");
+        assert_eq!(actual, expected, "{sample}");
+        assert_eq!(fs::read_to_string(file).unwrap(), xml);
+    }
+    assert!(!state.path().join("index-v1").exists());
+}
+
+#[test]
+fn stdio_reports_only_editable_module_declarations_at_the_quoted_value() {
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let xml = "<config>\n  <module name='Wrong_Name' setup_version='2.0'><sequence><module name='Other_Dependency'/></sequence></module>\n</config>";
+    let file = write_file(project.path(), MODULE_PATH, xml);
+    let root_file = write_file(project.path(), "src/etc/module.xml", xml);
+    let mut server = Mcp::start(project.path(), state.path());
+    server.initialize();
+    assert_eq!(server.configure()["status"], "ok");
+
+    let reply = server.diagnostics(MODULE_PATH);
+    assert_eq!(server.diagnostics(&format!("./{MODULE_PATH}")), reply);
+    let records = reply["diagnostics"].as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record["ruleId"], MODULE_RULE);
+    assert_eq!(record["severity"], "error");
+    assert_eq!(record["path"], MODULE_PATH);
+    assert_eq!(
+        record["message"],
+        "Provided module name \"Wrong_Name\" does not match expected \"Acme_Catalog\""
+    );
+    let start = xml.find("'Wrong_Name'").unwrap();
+    assert_eq!(
+        record["range"]["start"],
+        json!({"offset":start,"line":2,"column":16})
+    );
+    assert_eq!(
+        record["range"]["end"]["offset"],
+        start + "'Wrong_Name'".len()
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), xml);
+    assert_eq!(
+        server.diagnostics("src/etc/module.xml")["diagnostics"],
+        json!([])
+    );
+    assert_eq!(fs::read_to_string(root_file).unwrap(), xml);
+
+    for name in ["Acme_Catalog", "  "] {
+        fs::write(&file, xml.replace("Wrong_Name", name)).unwrap();
+        assert_eq!(server.diagnostics(MODULE_PATH)["diagnostics"], json!([]));
+    }
+}
+
+#[test]
+fn stdio_reports_layout_ranges_in_utf16_and_reads_saved_edits() {
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let xml = "<page>\n  <body>\n    <referenceBlock name='🛒' cacheable = 'false'/>\n    <container cacheable='false'/>\n    <block cacheable='true'/>\n  </body>\n</page>";
+    let file = write_file(project.path(), LAYOUT_PATH, xml.replace('\n', "\r\n"));
+    let mut server = Mcp::start(project.path(), state.path());
+    server.initialize();
+    assert_eq!(server.configure()["status"], "ok");
+
+    let reply = server.diagnostics(LAYOUT_PATH);
+    let records = reply["diagnostics"].as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    let attr = "cacheable = 'false'";
+    let prefix = &xml[..xml.find(attr).unwrap()];
+    let start = prefix.encode_utf16().count();
+    let column = prefix.rsplit('\n').next().unwrap().encode_utf16().count() + 1;
+    assert_eq!(
+        records[0]["range"],
+        json!({
+            "start":{"offset":start,"line":3,"column":column},
+            "end":{"offset":start+attr.len(),"line":3,"column":column+attr.len()},
+        })
+    );
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        xml.replace('\n', "\r\n")
+    );
+    fs::write(&file, xml.replace(attr, "cacheable='true'")).unwrap();
+    assert_eq!(server.diagnostics(LAYOUT_PATH)["diagnostics"], json!([]));
+    fs::write(&file, "<page><body></page>").unwrap();
+    let malformed = server.diagnostics(LAYOUT_PATH);
+    assert_eq!(malformed["status"], "invalid_xml");
+    assert_eq!(malformed["complete"], false);
+    assert_eq!(malformed["diagnostics"], json!([]));
+}
+
+#[test]
+fn stdio_applies_xml_suppressions_and_keeps_rule_selection_distinct() {
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let xml = format!(
+        "<page><body><!--suppress Unrelated,{CACHE_RULE} --><referenceBlock cacheable='false'/>\n\
+         <!-- suppress ALL --><referenceContainer><block cacheable='false'/></referenceContainer>\n\
+         <!--suppress Unrelated --><block name='reported' cacheable='false'/></body></page>"
+    );
+    write_file(project.path(), LAYOUT_PATH, &xml);
+    write_file(
+        project.path(),
+        "src/other.xml",
+        "<page><block cacheable='false'/></page>",
+    );
+    let mut server = Mcp::start(project.path(), state.path());
+    server.initialize();
+    assert_eq!(server.configure()["status"], "ok");
+
+    let reply = server.diagnostics(LAYOUT_PATH);
+    assert_eq!(reply["collectedFindings"], 1);
+    assert_eq!(
+        reply["diagnostics"][0]["range"]["start"]["offset"],
+        xml.rfind("cacheable='false'").unwrap()
+    );
+    assert_eq!(reply["ruleIds"], json!([CACHE_RULE]));
+    assert_eq!(
+        reply["skippedRules"],
+        json!([{"ruleId":MODULE_RULE,"reason":"not_applicable"}])
+    );
+    let selected = server.json(
+        "magento_diagnostics",
+        json!({"mode":"check","filePath":LAYOUT_PATH,"ruleIds":[MODULE_RULE,MODULE_RULE]}),
+    );
+    assert_eq!(selected["status"], "ok");
+    assert_eq!(selected["diagnostics"], json!([]));
+    assert_eq!(selected["ruleIds"], json!([]));
+    assert_eq!(selected["skippedRules"], reply["skippedRules"]);
+    assert_eq!(
+        server.diagnostics("src/other.xml")["skippedRules"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn stdio_diagnostic_limits_report_incomplete_results() {
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let file = write_file(project.path(), LAYOUT_PATH, "<page/>");
+    let mut server = Mcp::start(project.path(), state.path());
+    server.initialize();
+    assert_eq!(server.configure()["status"], "ok");
+
+    fs::write(
+        &file,
+        format!("<page>{}</page>", "<block cacheable='false'/>".repeat(26)),
+    )
+    .unwrap();
+    let default_limit = server.diagnostics(LAYOUT_PATH);
+    assert_eq!(default_limit["status"], "partial");
+    assert_eq!(default_limit["complete"], false);
+    assert_eq!(default_limit["successful"], false);
+    assert_eq!(default_limit["truncated"], true);
+    assert_eq!(default_limit["collectedFindings"], 26);
+    assert_eq!(default_limit["diagnostics"].as_array().unwrap().len(), 25);
+
+    fs::write(
+        &file,
+        format!(
+            "<page>{}</page>",
+            "<block cacheable='false'/>".repeat(1_002)
+        ),
+    )
+    .unwrap();
+    let findings = server.json(
+        "magento_diagnostics",
+        json!({"mode":"check","filePath":LAYOUT_PATH,"limit":100}),
+    );
+    assert_eq!(findings["status"], "partial");
+    assert_eq!(findings["collectedFindings"], 1_000);
+    assert_eq!(findings["diagnostics"].as_array().unwrap().len(), 100);
+
+    fs::write(&file, format!("<page>{}</page>", "<item/>".repeat(50_001))).unwrap();
+    let nodes = server.diagnostics(LAYOUT_PATH);
+    assert_eq!(nodes["status"], "partial");
+    assert_eq!(nodes["truncated"], true);
+    assert_eq!(nodes["complete"], false);
+
+    fs::write(&file, format!("<page>{}</page>", " ".repeat(1_048_576))).unwrap();
+    assert_eq!(server.diagnostics(LAYOUT_PATH)["status"], "file_too_large");
+}
+
+#[test]
+fn stdio_rejects_invalid_diagnostic_inputs_and_unavailable_files() {
+    let project = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let layout = write_file(project.path(), LAYOUT_PATH, "<page/>");
+    write_file(project.path(), "src/README.txt", "<page/>");
+    write_file(project.path(), "src/invalid.xml", [0xff]);
+    let mut server = Mcp::start(project.path(), state.path());
+    server.initialize();
+    let configured = server.configure();
+    assert_eq!(configured["status"], "ok");
+    for args in [
+        json!({"mode":"replace","filePath":LAYOUT_PATH}),
+        json!({"mode":"check"}),
+        json!({"mode":"check","filePath":"src/../file.xml"}),
+        json!({"mode":"check","filePath":layout}),
+        json!({"mode":"check","filePath":"src/absent.xml"}),
+        json!({"mode":"check","filePath":"src"}),
+        json!({"mode":"check","filePath":LAYOUT_PATH,"limit":0}),
+        json!({"mode":"check","filePath":LAYOUT_PATH,"limit":101}),
+        json!({"mode":"check","filePath":LAYOUT_PATH,"limit":u64::MAX}),
+        json!({"mode":"check","filePath":LAYOUT_PATH,"ruleIds":["UnknownRule"]}),
+    ] {
+        let reply = server.json("magento_diagnostics", args.clone());
+        assert_eq!(reply["status"], "invalid_request", "{args}");
+        assert_eq!(reply["complete"], false);
+    }
+    for args in [
+        json!({"mode":"check","filePath":LAYOUT_PATH,"limit":1.5}),
+        json!({"mode":"check","filePath":LAYOUT_PATH,"ruleIds":[17]}),
+    ] {
+        let reply = server.request(
+            "tools/call",
+            json!({"name":"magento_diagnostics","arguments":args}),
+        );
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+    }
+    assert_eq!(
+        server.diagnostics("src/README.txt")["status"],
+        "unsupported_file"
+    );
+    assert_eq!(
+        server.diagnostics("src/invalid.xml")["status"],
+        "invalid_xml"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let other = write_file(outside.path(), "outside.xml", "<page/>");
+        std::os::unix::fs::symlink(other, project.path().join("src/escape.xml")).unwrap();
+        assert_eq!(
+            server.diagnostics("src/escape.xml")["status"],
+            "invalid_request"
+        );
+        if unsafe { libc::geteuid() } != 0 {
+            let original = fs::metadata(&layout).unwrap().permissions();
+            fs::set_permissions(&layout, fs::Permissions::from_mode(0o000)).unwrap();
+            let unavailable = server.diagnostics(LAYOUT_PATH);
+            fs::set_permissions(&layout, original).unwrap();
+            assert_eq!(unavailable["status"], "file_unavailable");
+            assert_eq!(unavailable["complete"], false);
+        }
+    }
+    fs::rename(project.path().join("src"), project.path().join("relocated")).unwrap();
+    assert_eq!(
+        server.diagnostics(LAYOUT_PATH)["status"],
+        "invalid_configuration"
+    );
+    fs::write(configured["settingsFile"].as_str().unwrap(), b"{").unwrap();
+    let invalid_settings = server.diagnostics(LAYOUT_PATH);
+    assert_eq!(invalid_settings["status"], "invalid_configuration");
+    assert!(
+        invalid_settings["message"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid stored settings")
+    );
 }
 
 #[test]
