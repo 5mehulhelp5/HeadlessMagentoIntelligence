@@ -1,0 +1,628 @@
+{
+  "initialize": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "initialize",
+      "params": {
+        "protocolVersion": "2025-03-26"
+      }
+    },
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "result": {
+        "protocolVersion": "2025-03-26",
+        "capabilities": {
+          "tools": {}
+        },
+        "serverInfo": {
+          "name": "magento-hce",
+          "version": "1"
+        }
+      }
+    }
+  },
+  "tools_list": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "method": "tools/list",
+      "params": {}
+    },
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "result": {
+        "tools": [
+          {
+            "name": "configure_magento_project",
+            "description": "Read or persist HCE Magento project settings. action=status (default) is read-only; configure explicitly updates enabled, magentoPath and/or cliToolCandidates. Paths belong to the opened project. Indexing exclusions are unavailable. Settings survive tool calls and engine restarts.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "action": {
+                  "type": "string"
+                },
+                "magentoPath": {
+                  "type": "string"
+                },
+                "enabled": {
+                  "type": "boolean"
+                },
+                "cliToolCandidates": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "excludeGeneratedFiles": {
+                  "type": "boolean"
+                }
+              },
+              "required": [],
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "describe_magento_cli_environment",
+            "description": "Describe project-local Magento, PHP, Composer and Magerun wrappers, Docker Compose priority, working directories, DDEV configuration and DDEV project commands from .ddev/commands. Reads files only: no wrapper, PHP code, Docker command or metadata probe is executed. Requires configured, enabled Magento integration; does not require PHP PSI or indexing.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {},
+              "required": [],
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "get_magento_root_path",
+            "description": "Read this HCE project's configured Magento root without changing settings or requiring indexing.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {},
+              "required": [],
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "magento_diagnostics",
+            "description": "Run selected existing Magento XML inspections on one project-relative file. mode=help discovers rule IDs and limits; mode=check requires filePath. Reports severity, explanation, source range, truncation and readiness. Default severities, no editor profiles or quick-fix application. No PHP semantics or full-project validation.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "type": "string"
+                },
+                "filePath": {
+                  "type": "string"
+                },
+                "ruleIds": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "limit": {
+                  "type": "integer"
+                }
+              },
+              "required": [],
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "magento_inspect",
+            "description": "Read Magento XML declarations using shared IDE analysis. Modes: help, detailed_schema, query. Query types: module, module_dependencies (requires JSON PSI), layout_entities, di_config, observers_for_event, ui_component, ui_template, acl_or_menu. Text is the default. module, di_config, observers_for_event, layout_entities, ui_component and acl_or_menu support format=json with status, source records, filters and pagination. For observers, area filters source declarations and effectiveArea resolves the merged configuration. Method-plugin analysis requires desktop PHP support.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "type": "string"
+                },
+                "queryType": {
+                  "type": "string"
+                },
+                "parametersJson": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "mode"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "magento_intelligence",
+            "description": "Discover Magento and Adobe Commerce MCP tools for project inspection, setup, runtime, maintenance checks, compatibility, scaffolding, and bundled agent skills. Lists available tools and their arguments on request.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "tool": {
+                  "type": "string",
+                  "description": "Exact tool name to show its full description and argument schema. Omit for the catalog."
+                }
+              },
+              "required": [],
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "magento_magerun",
+            "description": "Inspect the selected Magerun runtime. help/status read files and cached metadata; commands, command_help and mcp_config may execute bounded version/list/help probes. No installation, download, service start, application operation, runtime fallback or MCP-server startup. Cache is bounded per project for this engine process and expires after five minutes.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "type": "string"
+                },
+                "command": {
+                  "type": "string"
+                },
+                "search": {
+                  "type": "string"
+                },
+                "offset": {
+                  "type": "integer"
+                },
+                "limit": {
+                  "type": "integer"
+                },
+                "refresh": {
+                  "type": "boolean"
+                },
+                "include": {
+                  "type": "string"
+                },
+                "exclude": {
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "magento_maintenance",
+            "description": "Check Magento maintenance: composer_install, ece_patches, setup_upgrade, cache_clean. check reads file evidence; verify explicitly runs bounded diagnostic probes in the selected runtime. Pass checkIds, changedFiles relative to the Magento root (including deletions), newlyEnabledModules from the module-list diff, and devMode=dev or no-dev. Suggested commands are never run.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "type": "string"
+                },
+                "checkIds": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "changedFiles": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "newlyEnabledModules": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "devMode": {
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "magento_skills",
+            "description": "Bundled Magento skill help, status (default, read-only), or explicit install. Select skills and project/agents/codex/claude target; customized copies are preserved unless overwrite=true. Installation never edits AGENTS.md or enables missing PHP features. Scaffold skill delivery does not provide scaffolding in HCE.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "type": "string"
+                },
+                "skills": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "agentTarget": {
+                  "type": "string"
+                },
+                "overwrite": {
+                  "type": "boolean"
+                }
+              },
+              "required": [],
+              "additionalProperties": false
+            }
+          }
+        ]
+      }
+    }
+  },
+  "invalid_tool_arguments": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "method": "tools/call",
+      "params": {
+        "name": "magento_inspect",
+        "arguments": {}
+      }
+    },
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "error": {
+        "code": -32602,
+        "message": "Arguments do not match the advertised tool schema"
+      }
+    }
+  },
+  "inspect_help": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 4,
+      "method": "tools/call",
+      "params": {
+        "name": "magento_inspect",
+        "arguments": {
+          "mode": "help"
+        }
+      }
+    },
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": 4,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "        Magento inspection library\n\n        Use this as a three-step lookup flow to keep context small:\n        1. `help`: choose a queryType from this compact catalog.\n        2. `detailed_schema`: load detailed parameters only for the chosen queryType.\n        3. `query`: run the selected inspection with queryType and parametersJson.\n\n        Queries:\n        - `module`: Find modules by exact or partial Magento module name.\n- `module_dependencies`: Inspect declared sequence ordering and Composer package requirements in either direction.\n- `di_config`: Find di.xml declarations related to a PHP FQN or virtual type.\n- `observers_for_event`: Find observer declarations by full or partial Magento event name.\n- `layout_entities`: Find layout handles, block names, and container names.\n- `ui_component`: Find UI component XML definitions by component file name.\n- `ui_template`: Resolve a literal UI template alias to candidate HTML files.\n- `acl_or_menu`: Find ACL resource IDs and admin menu entries.\n        Query `plugins_for_method` is unavailable: it requires the JetBrains PHP plugin. Use `di_config` for XML declarations; it does not resolve PHP methods or inheritance.\n\n        Next: call mode `detailed_schema` with one queryType before querying."
+          }
+        ],
+        "isError": false
+      }
+    }
+  },
+  "intelligence_catalog": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 5,
+      "method": "tools/call",
+      "params": {
+        "name": "magento_intelligence",
+        "arguments": {}
+      }
+    },
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": 5,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Magento and Adobe Commerce MCP tools\nFor a full description and argument schema, call magento_intelligence with the exact tool name.\n- configure_magento_project (direct): Read or persist HCE Magento project settings\n- describe_magento_cli_environment (direct): Describe project-local Magento, PHP, Composer and Magerun wrappers, Docker Compose priority, working directories, DDEV configuration and DDEV project commands from .ddev/commands\n- get_magento_root_path (direct): Read this HCE project's configured Magento root without changing settings or requiring indexing.\n- magento_diagnostics (direct): Run selected existing Magento XML inspections on one project-relative file\n- magento_inspect (direct): Read Magento XML declarations using shared IDE analysis\n- magento_intelligence (direct): Discover Magento and Adobe Commerce MCP tools for project inspection, setup, runtime, maintenance checks, compatibility, scaffolding, and bundled agent skills\n- magento_magerun (direct): Inspect the selected Magerun runtime\n- magento_maintenance (direct): Check Magento maintenance: composer_install, ece_patches, setup_upgrade, cache_clean\n- magento_skills (direct): Bundled Magento skill help, status (default, read-only), or explicit install"
+          }
+        ],
+        "isError": false
+      }
+    }
+  },
+  "intelligence_schema": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 6,
+      "method": "tools/call",
+      "params": {
+        "name": "magento_intelligence",
+        "arguments": {
+          "tool": "magento_inspect"
+        }
+      }
+    },
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": 6,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "magento_inspect\nRead Magento XML declarations using shared IDE analysis. Modes: help, detailed_schema, query. Query types: module, module_dependencies (requires JSON PSI), layout_entities, di_config, observers_for_event, ui_component, ui_template, acl_or_menu. Text is the default. module, di_config, observers_for_event, layout_entities, ui_component and acl_or_menu support format=json with status, source records, filters and pagination. For observers, area filters source declarations and effectiveArea resolves the merged configuration. Method-plugin analysis requires desktop PHP support.\nCall directly as magento_inspect.\n{\n    \"type\": \"object\",\n    \"properties\": {\n        \"mode\": {\n            \"type\": \"string\"\n        },\n        \"queryType\": {\n            \"type\": \"string\"\n        },\n        \"parametersJson\": {\n            \"type\": \"string\"\n        },\n        \"projectPath\": {\n            \"type\": \"string\",\n            \"description\": \" The project path. Pass this value ALWAYS if you are aware of it. It reduces numbers of ambiguous calls. \\n In the case you know only the current working directory you can use it as the project path.\\n If you're not aware about the project path you can ask user about it.\"\n        }\n    },\n    \"required\": [\n        \"mode\"\n    ],\n    \"additionalProperties\": false\n}"
+          }
+        ],
+        "isError": false
+      }
+    }
+  },
+  "module_schema": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 7,
+      "method": "tools/call",
+      "params": {
+        "name": "magento_inspect",
+        "arguments": {
+          "mode": "detailed_schema",
+          "queryType": "module"
+        }
+      }
+    },
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": 7,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "queryType: module\nFinds Magento modules by exact or partial module name.\nRequired: moduleName. Use `Vendor_Module` when known, or partial searches such as `Catalog`, `Magento_`, or `Foo`.\nExample parametersJson:\n{\"moduleName\":\"Magento_Catalog\"}\n\nStructured results (optional): add \"format\":\"json\" to parametersJson.\nOptional with format json: limit (1-100, default 20) and cursor (nextCursor from the previous page; keep the query and filters the same).\nSupported JSON filters path.\npath: project-relative directory or file prefix. A module at the project root has path `.`, which no path filter selects; its files, such as `etc/di.xml`, are selected as usual.\nReply: schemaVersion, queryType, query, scope, status (ok, no_matches, indexing, unavailable, invalid_request, stale_cursor), total, offset, returned, complete, nextCursor, and records with kind, key, path, line, module, area and query-specific fields.\nLine is null for whole-file records such as modules, layout handles and UI components.\nFor successful replies, total counts records after filtering, and complete means the last matching record has been returned.\nExample parametersJson:\n{\"moduleName\":\"…\",\"format\":\"json\",\"limit\":50}"
+          }
+        ],
+        "isError": false
+      }
+    }
+  },
+  "vendor_module_text": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 8,
+      "method": "tools/call",
+      "params": {
+        "name": "magento_inspect",
+        "arguments": {
+          "mode": "query",
+          "queryType": "module",
+          "parametersJson": "{\"moduleName\": \"Magento_Catalog\"}"
+        }
+      }
+    },
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": 8,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Found 3 Magento module match(es) for \"Magento_Catalog\".\n\nMagento_Catalog\npath: src/vendor/magento/module-catalog\neditable: no\netc: src/vendor/magento/module-catalog/etc\nview: src/vendor/magento/module-catalog/view\n\nMagento_CatalogGraphQl\npath: src/vendor/magento/module-catalog-graph-ql\neditable: no\netc: src/vendor/magento/module-catalog-graph-ql/etc\nview: -\n\nMagento_CatalogRuleConfigurable\npath: src/vendor/magento/module-catalog-rule-configurable\neditable: no\netc: src/vendor/magento/module-catalog-rule-configurable/etc\nview: -"
+          }
+        ],
+        "isError": false
+      }
+    }
+  },
+  "module_path_filter": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 9,
+      "method": "tools/call",
+      "params": {
+        "name": "magento_inspect",
+        "arguments": {
+          "mode": "query",
+          "queryType": "modules",
+          "parametersJson": "{\"moduleName\": \"Catalog\", \"format\": \"json\", \"path\": \"./src//vendor/magento/module-catalog\"}"
+        }
+      }
+    },
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": 9,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\n  \"nextCursor\": null,\n  \"total\": 1,\n  \"schemaVersion\": 1,\n  \"offset\": 0,\n  \"records\": [{\n    \"area\": null,\n    \"path\": \"src/vendor/magento/module-catalog\",\n    \"view\": \"src/vendor/magento/module-catalog/view\",\n    \"etc\": \"src/vendor/magento/module-catalog/etc\",\n    \"kind\": \"module\",\n    \"line\": null,\n    \"editable\": false,\n    \"module\": \"Magento_Catalog\",\n    \"name\": \"Magento_Catalog\",\n    \"key\": \"Magento_Catalog\",\n    \"preferred\": true\n  }],\n  \"query\": \"Catalog\",\n  \"scope\": {\n    \"area\": null,\n    \"path\": \"src/vendor/magento/module-catalog\",\n    \"module\": null\n  },\n  \"returned\": 1,\n  \"complete\": true,\n  \"queryType\": \"module\",\n  \"status\": \"ok\"\n}"
+          }
+        ],
+        "isError": false
+      }
+    }
+  },
+  "module_no_matches": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 10,
+      "method": "tools/call",
+      "params": {
+        "name": "magento_inspect",
+        "arguments": {
+          "mode": "query",
+          "queryType": "module",
+          "parametersJson": "{\"moduleName\": \"__absent__\", \"format\": \"json\"}"
+        }
+      }
+    },
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": 10,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\n  \"nextCursor\": null,\n  \"total\": 0,\n  \"schemaVersion\": 1,\n  \"offset\": 0,\n  \"records\": [],\n  \"query\": \"__absent__\",\n  \"scope\": {\n    \"area\": null,\n    \"path\": null,\n    \"module\": null\n  },\n  \"returned\": 0,\n  \"complete\": true,\n  \"queryType\": \"module\",\n  \"status\": \"no_matches\"\n}"
+          }
+        ],
+        "isError": false
+      }
+    }
+  },
+  "module_invalid_filter": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 11,
+      "method": "tools/call",
+      "params": {
+        "name": "magento_inspect",
+        "arguments": {
+          "mode": "query",
+          "queryType": "module",
+          "parametersJson": "{\"moduleName\": \"Catalog\", \"format\": \"json\", \"area\": \"frontend\"}"
+        }
+      }
+    },
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": 11,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\n  \"nextCursor\": null,\n  \"total\": 0,\n  \"schemaVersion\": 1,\n  \"offset\": 0,\n  \"records\": [],\n  \"query\": \"Catalog\",\n  \"scope\": null,\n  \"message\": \"Filter `area` is not supported for this queryType. Supported filters: `path`.\",\n  \"returned\": 0,\n  \"complete\": false,\n  \"queryType\": \"module\",\n  \"status\": \"invalid_request\"\n}"
+          }
+        ],
+        "isError": false
+      }
+    }
+  },
+  "module_prefix_page": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 12,
+      "method": "tools/call",
+      "params": {
+        "name": "magento_inspect",
+        "arguments": {
+          "mode": "query",
+          "queryType": "module",
+          "parametersJson": "{\"moduleName\": \"Magento_Catalog\", \"format\": \"json\", \"limit\": 1}"
+        }
+      }
+    },
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": 12,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\n  \"nextCursor\": \"djE6MToyZDA5OTczNDZhMmM2YWZl\",\n  \"total\": 3,\n  \"schemaVersion\": 1,\n  \"offset\": 0,\n  \"records\": [{\n    \"area\": null,\n    \"path\": \"src/vendor/magento/module-catalog\",\n    \"view\": \"src/vendor/magento/module-catalog/view\",\n    \"etc\": \"src/vendor/magento/module-catalog/etc\",\n    \"kind\": \"module\",\n    \"line\": null,\n    \"editable\": false,\n    \"module\": \"Magento_Catalog\",\n    \"name\": \"Magento_Catalog\",\n    \"key\": \"Magento_Catalog\",\n    \"preferred\": true\n  }],\n  \"query\": \"Magento_Catalog\",\n  \"scope\": {\n    \"area\": null,\n    \"path\": null,\n    \"module\": null\n  },\n  \"returned\": 1,\n  \"complete\": false,\n  \"queryType\": \"module\",\n  \"status\": \"ok\"\n}"
+          }
+        ],
+        "isError": false
+      }
+    }
+  },
+  "module_dependencies": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 13,
+      "method": "tools/call",
+      "params": {
+        "name": "magento_inspect",
+        "arguments": {
+          "mode": "query",
+          "queryType": "module_dependencies",
+          "parametersJson": "{\"moduleName\": \"Foo_Bar\", \"direction\": \"both\", \"limit\": 2}"
+        }
+      }
+    },
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": 13,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"coverage\":\"Indexed module declarations and composer.json directly at each module root. sequence_after is ordering, not a hard dependency. Composer require and require-dev are distinct package declarations; targetModules maps only explicit module-root package names. No parent/multi-module package ownership inference, Composer solving, installed/enabled-state checks, transitive closure, effective load order, PHP or runtime validation. Source line/column are 1-based; offsets are UTF-16 with exclusive end. Missing declarations can still have inbound sequence references.\",\"problemCount\":0,\"moduleName\":\"Foo_Bar\",\"declarationCount\":1,\"edges\":[{\"fromModule\":\"Foo_Bar\",\"fromPackage\":\"foo/bar\",\"constraintSource\":{\"path\":\"src/app/code/Foo/Bar/composer.json\",\"endOffset\":141,\"startOffset\":138,\"line\":7,\"column\":26},\"versionConstraint\":\"*\",\"kind\":\"composer_require\",\"toPackage\":\"magento/framework\",\"targetModules\":[],\"source\":{\"path\":\"src/app/code/Foo/Bar/composer.json\",\"endOffset\":136,\"startOffset\":117,\"line\":7,\"column\":5},\"direction\":\"dependency\"},{\"fromModule\":\"Foo_Bar\",\"kind\":\"sequence_after\",\"source\":{\"path\":\"src/app/code/Foo/Bar/etc/module.xml\",\"endOffset\":251,\"startOffset\":234,\"line\":5,\"column\":26},\"toModule\":\"Magento_Catalog\",\"targetDeclared\":true,\"direction\":\"dependency\"}],\"scan\":{\"maxModuleFiles\":2000,\"maxFileBytes\":262144,\"composerFiles\":7,\"moduleFiles\":9,\"bounded\":false,\"maxEdges\":20000},\"truncated\":false,\"totalEdges\":2,\"declarations\":[{\"root\":\"src/app/code/Foo/Bar\",\"name\":\"Foo_Bar\",\"source\":{\"path\":\"src/app/code/Foo/Bar/etc/module.xml\",\"endOffset\":188,\"startOffset\":179,\"line\":3,\"column\":18},\"packageName\":\"foo/bar\",\"composerStatus\":\"ok\"}],\"queryType\":\"module_dependencies\",\"moduleFound\":true,\"returnedEdges\":2,\"complete\":true,\"problemsTruncated\":false,\"status\":\"ok\",\"successful\":true,\"direction\":\"both\",\"problems\":[]}"
+          }
+        ],
+        "isError": false
+      }
+    }
+  },
+  "effective_observers": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 14,
+      "method": "tools/call",
+      "params": {
+        "name": "magento_inspect",
+        "arguments": {
+          "mode": "query",
+          "queryType": "observers_for_event",
+          "parametersJson": "{\"eventName\": \"test_event_in_test_class\", \"effectiveArea\": \"adminhtml\", \"area\": \"global\", \"format\": \"json\"}"
+        }
+      }
+    },
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": 14,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\n  \"nextCursor\": null,\n  \"schemaVersion\": 1,\n  \"offset\": 0,\n  \"records\": [{\n    \"area\": \"global\",\n    \"declaredDisabled\": null,\n    \"instance\": \"Magento\\\\Catalog\\\\Observer\\\\TestObserver\",\n    \"kind\": \"observer\",\n    \"line\": 11,\n    \"module\": \"Magento_Catalog\",\n    \"decidedBy\": \"src/app/code/Foo/Bar/etc/adminhtml/events.xml\",\n    \"target\": \"test_event_in_test_class\",\n    \"instanceFile\": \"src/vendor/magento/module-catalog/etc/events.xml\",\n    \"path\": \"src/vendor/magento/module-catalog/etc/events.xml\",\n    \"sortOrder\": null,\n    \"name\": \"test_observer\",\n    \"disabled\": false,\n    \"observerName\": \"test_observer\",\n    \"key\": \"test_event_in_test_class\",\n    \"status\": \"disabled\"\n  }],\n  \"query\": \"test_event_in_test_class\",\n  \"message\": \"Configuration resolved for area adminhtml.\",\n  \"queryType\": \"observers_for_event\",\n  \"mode\": \"effective\",\n  \"total\": 1,\n  \"scope\": {\n    \"area\": \"global\",\n    \"path\": null,\n    \"module\": null,\n    \"effectiveArea\": \"adminhtml\"\n  },\n  \"returned\": 1,\n  \"complete\": true,\n  \"status\": \"ok\"\n}"
+          }
+        ],
+        "isError": false
+      }
+    }
+  },
+  "vendor_diagnostics": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 15,
+      "method": "tools/call",
+      "params": {
+        "name": "magento_diagnostics",
+        "arguments": {
+          "mode": "check",
+          "filePath": "src/vendor/magento/module-catalog/view/frontend/layout/default.xml",
+          "ruleIds": [
+            "CacheableFalseInDefaultLayoutInspection"
+          ]
+        }
+      }
+    },
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": 15,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"coverage\":\"Selected XML inspections only; default severities; no editor profile, schema or PHP semantic validation. Ranges are 1-based line/column and UTF-16 offsets; end is exclusive.\",\"ruleIds\":[\"CacheableFalseInDefaultLayoutInspection\"],\"diagnostics\":[{\"severity\":\"warning\",\"path\":\"src/vendor/magento/module-catalog/view/frontend/layout/default.xml\",\"range\":{\"start\":{\"offset\":34,\"line\":1,\"column\":35},\"end\":{\"offset\":51,\"line\":1,\"column\":52}},\"ruleId\":\"CacheableFalseInDefaultLayoutInspection\",\"message\":\"Cacheable false attribute on the default layout will disable cache site-wide\",\"explanation\":\"Flags cacheable=false on block/referenceBlock in default.xml because it disables full-page caching across pages using this handle.\"}],\"collectedFindings\":1,\"truncated\":false,\"readOnly\":true,\"complete\":true,\"processedElements\":38,\"skippedRules\":[],\"status\":\"ok\",\"successful\":true}"
+          }
+        ],
+        "isError": false
+      }
+    }
+  },
+  "vendor_module_diagnostics": {
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 16,
+      "method": "tools/call",
+      "params": {
+        "name": "magento_diagnostics",
+        "arguments": {
+          "mode": "check",
+          "filePath": "src/vendor/contract/module-mismatched/etc/module.xml",
+          "ruleIds": [
+            "ModuleDeclarationInModuleXmlInspection"
+          ]
+        }
+      }
+    },
+    "reply": {
+      "jsonrpc": "2.0",
+      "id": 16,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"coverage\":\"Selected XML inspections only; default severities; no editor profile, schema or PHP semantic validation. Ranges are 1-based line/column and UTF-16 offsets; end is exclusive.\",\"ruleIds\":[\"ModuleDeclarationInModuleXmlInspection\"],\"diagnostics\":[],\"collectedFindings\":0,\"truncated\":false,\"readOnly\":true,\"complete\":true,\"processedElements\":23,\"skippedRules\":[],\"status\":\"ok\",\"successful\":true}"
+          }
+        ],
+        "isError": false
+      }
+    }
+  }
+}

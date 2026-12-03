@@ -10,3 +10,35 @@
 Experimental headless code intelligence for Magento. The goal is to build a Model Context Protocol (MCP) server that indexes Magento projects so AI models can find and understand the code more easily.
 
 I started this project for my own Magento work. It's a work in progress, and if you're curious, you're welcome to try it as it takes shape.
+
+## Rust preview
+
+The Rust preview serves `magento_inspect/module`, `configure_magento_project`, `get_magento_root_path`, and `magento_intelligence` over MCP stdio. It reads saved files using an SQLite index and runs without a JetBrains runtime.
+
+Build with Rust 1.89 or newer.
+
+```sh
+cargo build --release --locked
+target/release/magento-intelligence serve --project /path/to/checkout
+```
+
+Register that command under `magento-hce` in an MCP client. Call `configure_magento_project` with `{"action":"configure","magentoPath":"src","enabled":true}` for a Magento root under `src/`. Use `"magentoPath":"."` when Magento is at the checkout root. Then call `magento_inspect` with `mode: "query"`, `queryType: "module"`, and a `parametersJson` string such as `{"moduleName":"Magento_Catalog","format":"json"}`.
+
+Settings and indexes default to `$XDG_STATE_HOME/magento-intelligence` or `~/.local/state/magento-intelligence`. Use `--state-dir` to choose another location. The server watches the checkout and reuses indexed declarations using file fingerprints. Updates reconcile the scoped module inventory before publishing. Warm queries reuse that snapshot when the native watcher reports no changes. The server periodically reconciles the module inventory on demand where native watching is unavailable.
+
+The module preview discovers declarations in the configured root, `app/code`, and standard Composer package directories, including an in-root `config.vendor-dir`. It keeps duplicate module names, prefers editable copies, and orders ties by path. Cursors from HCE require a new first page. Module dependencies and the remaining inspection and operational tools are tracked in the [migration plan](HEADLESS_RUST_MIGRATION_PLAN.md).
+
+## Regression tests
+
+```sh
+cargo test --locked
+```
+
+The stdio suite configures a nested checkout, replays module requests against captured HCE replies, and verifies that saved edits invalidate cursors and malformed XML drops obsolete declarations. The index suite compares persisted updates with a clean rebuild after create, edit, rename, delete, restart, and explicit reconciliation.
+
+[The captured contract](tests/fixtures/hce-release-contract.json) came from the local `2026.3.7-alpha-2` build and the launcher at `e59791ec`. It includes the full legacy tool schemas and representative module, dependency, effective-observer, and vendor diagnostic replies. To refresh it, prepare the upstream shared Magento fixture under `src/`, add the `Foo_Bar` adminhtml observer override and module order from the HCE runtime contract test, add a `cacheable="false"` block to `src/vendor/magento/module-catalog/view/frontend/layout/default.xml`, and write `<config><module name="Wrong_Module"/></config>` to `src/vendor/contract/module-mismatched/etc/module.xml`. Pass the configured launcher's `setup --client stdio` output to the capture script.
+
+```sh
+python3 scripts/capture_hce_contract.py --setup-json /path/to/setup.json \
+  --output tests/fixtures/hce-release-contract.json
+```

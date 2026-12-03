@@ -1,0 +1,4 @@
+/target/
+/.idea/
+/magento-intelligence.iml
+__pycache__/

@@ -1,0 +1,494 @@
+use std::{collections::BTreeMap, time::Duration};
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::{discovery, index::ModuleMatch, project::Project};
+
+const DEFAULT_LIMIT: usize = 20;
+const MAX_LIMIT: usize = 100;
+const QUERY_TYPE: &str = "module";
+const CURSOR_VERSION: &str = "rust-v1";
+const INDEXING: &str = "Indexes are not ready yet. Wait for indexing to finish and retry.";
+const MISSING_TYPE: &str = "Provide queryType to inspect. Call magento_inspect with mode `help` for the compact query catalog.";
+const MISSING_PARAMETER: &str = "Missing required parameter `moduleName` for queryType `module`.";
+
+pub(crate) const HELP: &str = r#"Magento inspection library
+
+Use this as a three-step lookup flow to keep context small:
+1. `help`: choose a queryType from this compact catalog.
+2. `detailed_schema`: load detailed parameters only for the chosen queryType.
+3. `query`: run the selected inspection with queryType and parametersJson.
+
+Queries:
+- `module`: Find modules by exact or partial Magento module name.
+
+Next: call mode `detailed_schema` with one queryType before querying."#;
+
+const SCHEMA: &str = r#"queryType: module
+Finds Magento modules by exact or partial module name.
+Required: moduleName. Use `Vendor_Module` when known, or partial searches such as `Catalog`, `Magento_`, or `Foo`.
+Example parametersJson:
+{"moduleName":"Magento_Catalog"}
+
+Structured results (optional): add "format":"json" to parametersJson.
+Optional with format json: limit (1-100, default 20) and cursor (nextCursor from the previous page; keep the query and filters the same).
+Supported JSON filters path.
+path: project-relative directory or file prefix. A module at the project root has path `.`, which no path filter selects; its files, such as `etc/di.xml`, are selected as usual.
+Reply: schemaVersion, queryType, query, scope, status (ok, no_matches, partial, indexing, unavailable, invalid_request, stale_cursor), total, offset, returned, complete, nextCursor, and records with kind, key, path, line, module, area and query-specific fields.
+Line is null for module records. For successful replies, total counts records after filtering, and complete means the last matching record has been returned. Partial replies include incompleteSources.
+Example parametersJson:
+{"moduleName":"…","format":"json","limit":50}"#;
+
+pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
+    let kind = normalize_type(args["queryType"].as_str().unwrap_or_default());
+    match args["mode"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase()
+        .as_str()
+    {
+        "help" => return HELP.into(),
+        "schema" | "detailed_schema" => {
+            return if kind == QUERY_TYPE {
+                SCHEMA.into()
+            } else {
+                unsupported(&kind).1
+            };
+        }
+        "query" => {}
+        _ => return "mode must be help, detailed_schema, or query.".into(),
+    }
+
+    let raw = args["parametersJson"].as_str().unwrap_or_default();
+    let parameters = match parameter_object(raw) {
+        Ok(value) => value,
+        Err(message) => return message,
+    };
+    let format = parameter_text(&parameters, "format")
+        .unwrap_or_else(|| "text".into())
+        .to_lowercase();
+    let structured = format == "json";
+    if kind != QUERY_TYPE {
+        let (status, message) = unsupported(&kind);
+        return respond_error(structured, &kind, "", None, status, &message);
+    }
+
+    let settings = match project.load() {
+        Ok(settings) => settings,
+        Err(error) => {
+            return respond_error(
+                structured,
+                &kind,
+                "",
+                None,
+                "unavailable",
+                &error.to_string(),
+            );
+        }
+    };
+    let root = match (settings.enabled, settings.magento_path) {
+        (false, _) => {
+            project.index = None;
+            return respond_error(
+                structured,
+                &kind,
+                "",
+                None,
+                "unavailable",
+                "Magento integration is disabled; use configure_magento_project.",
+            );
+        }
+        (true, None) => {
+            return respond_error(
+                structured,
+                &kind,
+                "",
+                None,
+                "unavailable",
+                "Magento root is not configured; use configure_magento_project.",
+            );
+        }
+        (true, Some(root)) => match discovery::resolve_root(&project.path, &root) {
+            Ok(root) => root,
+            Err(_) => {
+                return respond_error(
+                    structured,
+                    &kind,
+                    "",
+                    None,
+                    "unavailable",
+                    "Configured Magento root is unavailable or outside this project; use configure_magento_project.",
+                );
+            }
+        },
+    };
+
+    let name = parameter_text(&parameters, "moduleName").unwrap_or_default();
+    let options = match Options::parse(&parameters, &format) {
+        Ok(options) => options,
+        Err(message) => {
+            return respond_error(structured, &kind, &name, None, "invalid_request", &message);
+        }
+    };
+    if name.is_empty() {
+        let message = if structured {
+            MISSING_PARAMETER.into()
+        } else {
+            format!(
+                "{MISSING_PARAMETER} Call magento_inspect with mode `detailed_schema` and queryType `module` for the expected parameters."
+            )
+        };
+        return respond_error(
+            structured,
+            &kind,
+            &name,
+            Some(&options),
+            "invalid_request",
+            &message,
+        );
+    }
+
+    let identity = (project.path.clone(), root.clone());
+    let index = match project.index(&root) {
+        Ok(index) => index,
+        Err(error) => {
+            let message = error.to_string();
+            let status = if message.starts_with("Magento state is busy") {
+                "indexing"
+            } else {
+                "unavailable"
+            };
+            return respond_error(structured, &kind, &name, Some(&options), status, &message);
+        }
+    };
+    match index.ensure_fresh(Duration::from_secs(5)) {
+        Ok(true) => {}
+        Ok(false) => {
+            return respond_error(
+                structured,
+                &kind,
+                &name,
+                Some(&options),
+                "indexing",
+                INDEXING,
+            );
+        }
+        Err(error) => {
+            return respond_error(
+                structured,
+                &kind,
+                &name,
+                Some(&options),
+                "unavailable",
+                &error.to_string(),
+            );
+        }
+    }
+    let results = index
+        .query(&name, options.path.as_deref())
+        .and_then(|records| Ok((records, index.incomplete_sources(options.path.as_deref())?)));
+    let (records, incomplete) = match results {
+        Ok(results) => results,
+        Err(error) => {
+            return respond_error(
+                structured,
+                &kind,
+                &name,
+                Some(&options),
+                "unavailable",
+                &error.to_string(),
+            );
+        }
+    };
+    if structured {
+        render_json(&name, &options, &records, &incomplete, &identity)
+    } else {
+        render_text(&name, &records, &incomplete)
+    }
+}
+
+fn normalize_type(raw: &str) -> String {
+    let kind = raw.trim().to_lowercase().replace('-', "_");
+    match kind.as_str() {
+        "magento_module" | "modules" => QUERY_TYPE.into(),
+        "di" | "di_for_class" => "di_config".into(),
+        "plugins" | "plugin_method" => "plugins_for_method".into(),
+        "observers" | "event_observers" => "observers_for_event".into(),
+        "layout" => "layout_entities".into(),
+        "ui" | "ui_components" => "ui_component".into(),
+        "acl" | "menu" => "acl_or_menu".into(),
+        _ => kind,
+    }
+}
+
+fn unsupported(kind: &str) -> (&'static str, String) {
+    match kind {
+        "" => ("invalid_request", MISSING_TYPE.into()),
+        "module_dependencies"
+        | "di_config"
+        | "plugins_for_method"
+        | "observers_for_event"
+        | "layout_entities"
+        | "ui_component"
+        | "ui_template"
+        | "acl_or_menu"
+        | "js_config" => (
+            "unavailable",
+            format!("Query `{kind}` is unavailable in this host. Available queries: module."),
+        ),
+        _ => (
+            "invalid_request",
+            format!(
+                "Unknown queryType `{kind}`. Supported values: module. Call magento_inspect with mode `help` for the compact query catalog."
+            ),
+        ),
+    }
+}
+
+fn parameter_object(raw: &str) -> Result<Value, String> {
+    if raw.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    match serde_json::from_str::<Value>(raw) {
+        Ok(value) if value.is_object() => Ok(value),
+        Ok(_) => Err("parametersJson must be a valid JSON object.".into()),
+        Err(error) => Err(format!(
+            "parametersJson must be a valid JSON object. {error}"
+        )),
+    }
+}
+
+fn parameter_text(parameters: &Value, name: &str) -> Option<String> {
+    let value = parameters.get(name)?;
+    match value {
+        Value::Null => None,
+        Value::String(value) => Some(value.trim().into()),
+        value => Some(value.to_string()),
+    }
+}
+
+struct Options {
+    limit: usize,
+    cursor: Option<String>,
+    path: Option<String>,
+}
+
+impl Options {
+    fn parse(parameters: &Value, format: &str) -> Result<Self, String> {
+        if !matches!(format, "text" | "json") {
+            return Err("format must be `text` or `json`.".into());
+        }
+        let supplied = ["limit", "cursor", "module", "area", "path"]
+            .into_iter()
+            .filter(|key| parameters.get(key).is_some())
+            .collect::<Vec<_>>();
+        if format == "text" && !supplied.is_empty() {
+            let names = supplied
+                .into_iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!("{names} require `\"format\":\"json\"`."));
+        }
+        for filter in ["module", "area"] {
+            if parameters.get(filter).is_some() {
+                return Err(format!(
+                    "Filter `{filter}` is not supported for this queryType. Supported filters: `path`."
+                ));
+            }
+        }
+        let limit = match parameters.get("limit") {
+            None => DEFAULT_LIMIT,
+            Some(value) => value
+                .as_u64()
+                .and_then(|value| usize::try_from(value).ok())
+                .or_else(|| value.as_str().and_then(|value| value.parse::<usize>().ok()))
+                .filter(|value| (1..=MAX_LIMIT).contains(value))
+                .ok_or("limit must be an integer from 1 to 100.")?,
+        };
+        if parameters.get("effectiveArea").is_some() {
+            return Err("effectiveArea is not supported for this queryType.".into());
+        }
+        let path = parameter_text(parameters, "path")
+            .filter(|text| !text.is_empty())
+            .map(|raw| normalize_path(&raw))
+            .transpose()?;
+        let cursor = parameter_text(parameters, "cursor").filter(|text| !text.is_empty());
+        Ok(Self {
+            limit,
+            cursor,
+            path,
+        })
+    }
+
+    fn scope(&self) -> Value {
+        json!({"module":null, "area":null, "path":self.path})
+    }
+}
+
+fn normalize_path(raw: &str) -> Result<String, String> {
+    let path = raw.replace('\\', "/");
+    let parts: Vec<_> = path
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "."))
+        .collect();
+    if path.starts_with('/')
+        || matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic())
+        || parts.is_empty()
+        || parts.contains(&"..")
+    {
+        return Err(
+            "path must be a project-relative directory or file, such as `app/code/Vendor/Module`."
+                .into(),
+        );
+    }
+    Ok(parts.join("/"))
+}
+
+fn respond_error(
+    json_output: bool,
+    kind: &str,
+    query: &str,
+    options: Option<&Options>,
+    status: &str,
+    message: &str,
+) -> String {
+    if !json_output {
+        return message.into();
+    }
+    json!({"schemaVersion":1, "queryType":kind, "query":query, "scope":options.map(Options::scope),
+           "status":status, "message":message, "total":0, "offset":0, "returned":0,
+           "complete":false, "nextCursor":null, "records":[]})
+    .to_string()
+}
+
+fn render_json(
+    name: &str,
+    options: &Options,
+    records: &[ModuleMatch],
+    incomplete: &[String],
+    identity: &(std::path::PathBuf, std::path::PathBuf),
+) -> String {
+    let fingerprint = format!(
+        "{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&(identity, name, &options.path, records, incomplete))
+                .expect("module results are serializable")
+        )
+    );
+    let continuation = options
+        .cursor
+        .as_deref()
+        .map(|cursor| cursor_offset(cursor, &fingerprint))
+        .transpose();
+    let offset = match continuation {
+        Ok(offset) if offset.unwrap_or_default() <= records.len() => offset.unwrap_or_default(),
+        Ok(_) => {
+            return respond_error(
+                true,
+                QUERY_TYPE,
+                name,
+                Some(options),
+                "invalid_request",
+                "cursor points past the end of the result. Start again without cursor.",
+            );
+        }
+        Err((status, message)) => {
+            return respond_error(true, QUERY_TYPE, name, Some(options), status, message);
+        }
+    };
+    let end = (offset + options.limit).min(records.len());
+    let next = (end < records.len())
+        .then(|| URL_SAFE_NO_PAD.encode(format!("{CURSOR_VERSION}:{end}:{fingerprint}")));
+    let status = if !incomplete.is_empty() {
+        "partial"
+    } else if records.is_empty() {
+        "no_matches"
+    } else {
+        "ok"
+    };
+    let mut reply = json!({"schemaVersion":1, "queryType":QUERY_TYPE, "query":name, "scope":options.scope(),
+        "status":status, "total":records.len(), "offset":offset, "returned":end-offset,
+        "complete":next.is_none() && incomplete.is_empty(), "nextCursor":next, "records":records[offset..end]});
+    if !incomplete.is_empty() {
+        reply["message"] = json!("Some module declarations could not be read.");
+        reply["incompleteSources"] = json!(incomplete);
+    }
+    reply.to_string()
+}
+
+fn cursor_offset(cursor: &str, fingerprint: &str) -> Result<usize, (&'static str, &'static str)> {
+    const INVALID: (&str, &str) = (
+        "invalid_request",
+        "cursor is not a nextCursor value from this tool.",
+    );
+    const STALE: (&str, &str) = (
+        "stale_cursor",
+        "The query scope or results changed since this cursor was issued. Start again without cursor.",
+    );
+    let decoded = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| INVALID)?;
+    let encoded = std::str::from_utf8(&decoded).map_err(|_| INVALID)?;
+    let mut parts = encoded.split(':');
+    let (Some(version @ ("v1" | CURSOR_VERSION)), Some(offset), Some(hash), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(INVALID);
+    };
+    let offset = offset.parse::<usize>().map_err(|_| INVALID)?;
+    if version != CURSOR_VERSION || hash != fingerprint {
+        return Err(STALE);
+    }
+    Ok(offset)
+}
+
+fn render_text(name: &str, records: &[ModuleMatch], incomplete: &[String]) -> String {
+    let mut counts = BTreeMap::new();
+    for record in records {
+        *counts.entry(&record.name).or_insert(0) += 1;
+    }
+    let mut text = if counts.is_empty() && !incomplete.is_empty() {
+        "Some module declarations could not be read.".into()
+    } else if counts.is_empty() {
+        format!("No Magento modules matched \"{name}\".")
+    } else {
+        format!(
+            "Found {} Magento module match(es) for \"{name}\".",
+            counts.len()
+        )
+    };
+    let mut last = None;
+    let mut shown = 0;
+    for record in records {
+        if last != Some(&record.name) {
+            if shown == DEFAULT_LIMIT {
+                text.push_str("\n\nMore results exist. Add \"format\":\"json\" to parametersJson and follow nextCursor to read every record; detailed_schema lists the filters of this queryType.");
+                break;
+            }
+            last = Some(&record.name);
+            shown += 1;
+        }
+        use std::fmt::Write;
+        let _ = write!(text, "\n\n{}\npath: {}", record.name, record.path);
+        if counts[&record.name] > 1 {
+            let _ = write!(
+                text,
+                "\npreferred: {}",
+                if record.preferred { "yes" } else { "no" }
+            );
+        }
+        let _ = write!(
+            text,
+            "\neditable: {}\netc: {}\nview: {}",
+            if record.editable { "yes" } else { "no" },
+            record.etc,
+            record.view.as_deref().unwrap_or("-")
+        );
+    }
+    if !incomplete.is_empty() && !records.is_empty() {
+        text.push_str("\n\nSome module declarations could not be read.");
+    }
+    text
+}
