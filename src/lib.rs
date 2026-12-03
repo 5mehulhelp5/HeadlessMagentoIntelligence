@@ -1,3 +1,4 @@
+mod diagnostics;
 mod discovery;
 mod index;
 mod inspect;

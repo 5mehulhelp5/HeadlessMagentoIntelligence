@@ -3,7 +3,7 @@ use std::io::{BufRead, Write};
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::{inspect, project::Project, skills};
+use crate::{diagnostics, inspect, project::Project, skills};
 
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -12,14 +12,16 @@ const MAX_LINE_BYTES: usize = 1024 * 1024;
 enum Tool {
     Configure,
     Root,
+    Diagnostics,
     Inspect,
     Intelligence,
     Skills,
 }
 
-const TOOLS: [Tool; 5] = [
+const TOOLS: [Tool; 6] = [
     Tool::Configure,
     Tool::Root,
+    Tool::Diagnostics,
     Tool::Inspect,
     Tool::Intelligence,
     Tool::Skills,
@@ -30,6 +32,7 @@ impl Tool {
         match self {
             Self::Configure => "configure_magento_project",
             Self::Root => "get_magento_root_path",
+            Self::Diagnostics => "magento_diagnostics",
             Self::Inspect => "magento_inspect",
             Self::Intelligence => "magento_intelligence",
             Self::Skills => "magento_skills",
@@ -48,6 +51,12 @@ impl Tool {
             Self::Root => (
                 "Read this HCE project's configured Magento root without changing settings or requiring indexing.",
                 json!({}),
+                &[],
+            ),
+            Self::Diagnostics => (
+                "Check one project-relative XML file for Magento module declarations and default layout cacheability. Use mode=help for supported rules and limits. Results include severity and source ranges.",
+                json!({"mode":{"type":"string"}, "filePath":{"type":"string"},
+                    "ruleIds":{"type":"array","items":{"type":"string"}}, "limit":{"type":"integer"}}),
                 &[],
             ),
             Self::Inspect => (
@@ -72,14 +81,19 @@ impl Tool {
 
     fn schema(self) -> Value {
         let (description, properties, required) = self.details();
-        json!({"name":self.name(), "description":description,
-               "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
+        let mut schema = json!({"name":self.name(), "description":description,
+            "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}});
+        if matches!(self, Self::Diagnostics) {
+            schema["annotations"] = json!({"readOnlyHint":true});
+        }
+        schema
     }
 
     fn call(self, project: &mut Project, args: &Value) -> String {
         match self {
             Self::Configure => project.configure(args).to_string(),
             Self::Root => project.root().to_string(),
+            Self::Diagnostics => diagnostics::execute(project, args).to_string(),
             Self::Inspect => inspect::inspect(project, args),
             Self::Skills => skills::execute(&project.path, args),
             Self::Intelligence => {
@@ -201,8 +215,10 @@ impl Server {
             match properties[*field]["type"].as_str() {
                 Some("boolean") => !value.is_boolean(),
                 Some("array") => value.as_array().is_none_or(|items| {
-                    matches!(tool, Tool::Skills) && items.iter().any(|item| !item.is_string())
+                    matches!(tool, Tool::Skills | Tool::Diagnostics)
+                        && items.iter().any(|item| !item.is_string())
                 }),
+                Some("integer") => !value.is_i64() && !value.is_u64(),
                 _ => !value.is_string(),
             }
         });
