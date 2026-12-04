@@ -7,7 +7,8 @@ use std::{
 use serde_json::{Value, json};
 use yaml_rust2::{
     Yaml, YamlLoader,
-    parser::{Event, Parser, Tag},
+    parser::{Event, MarkedEventReceiver, Parser, Tag},
+    scanner::TScalarStyle,
     yaml::Hash,
 };
 
@@ -22,6 +23,8 @@ const MAX_FILE_BYTES: usize = 262_144;
 const MAX_TOTAL_BYTES: usize = 1_048_576;
 const MAX_YAML_DEPTH: usize = 64;
 const MAX_YAML_EVENTS: usize = 32_768;
+const INVALID_YAML: &str = "Invalid or unsupported DDEV YAML";
+const CORE_TAG: &str = "tag:yaml.org,2002:";
 const SCALARS: &[&str] = &[
     "name",
     "type",
@@ -36,7 +39,7 @@ const NESTED: &[(&str, &[&str])] = &[
     ("database", &["type", "version"]),
 ];
 
-pub(super) fn discover(project: &Path, magento: &Path) -> Option<(PathBuf, Value)> {
+pub(super) fn discover(project: &Path, magento: &Path) -> Option<Environment> {
     let config = magento
         .ancestors()
         .take_while(|path| path.starts_with(project))
@@ -58,53 +61,104 @@ pub(super) fn discover(project: &Path, magento: &Path) -> Option<(PathBuf, Value
     });
 
     let mut configuration = Configuration::default();
-    let error = configuration.load(project, &config).err();
-    let mut report = json!({
-        "runtime":"ddev",
-        "status":if error.is_some() {"invalid_configuration"} else if executable.is_none() {"missing_launcher"} else {"configured"},
-        "configuration":configuration.report(error.as_deref()),
-        "projectRoot":directory.parent().expect("DDEV directory has a parent"),
-        "cwd":magento,"executable":executable,"runtimeProbed":false,
-    });
-    if error.is_none() {
-        let arguments = configuration.exec_arguments();
+    configuration.error = configuration.load(project, &config).err();
+    let (exec_prefix, project_commands) = if configuration.error.is_none() {
         let launcher = executable
             .as_deref()
             .and_then(Path::to_str)
             .unwrap_or("ddev");
-        let prefix: Vec<_> = std::iter::once(launcher)
-            .chain(arguments.iter().map(String::as_str))
-            .collect();
-        let example = prefix
-            .iter()
-            .copied()
-            .chain(["php", "-v"])
-            .map(shell_quote)
-            .collect::<Vec<_>>()
-            .join(" ");
-        report["execPrefix"] = json!(prefix);
-        report["terminalGuidance"] = json!({
-            "command":example,"cwd":magento,
-            "message":"If execution needs interactive permissions, run the command in your terminal from the reported working directory."
-        });
-        report["projectCommands"] =
-            commands::discover(project, directory, configuration.string("type"));
-        report["usage"] = json!(
-            "Append the intended command and arguments to execPrefix and run from cwd. The default service is web. Check runtime state before running ddev exec, which starts a stopped project."
-        );
+        let mut prefix = vec![launcher.to_owned()];
+        prefix.extend(configuration.exec_arguments());
+        let commands = commands::discover(project, directory, configuration.string("type"));
+        (Some(prefix), Some(commands))
+    } else {
+        (None, None)
+    };
+    Some(Environment {
+        project_root: directory
+            .parent()
+            .expect("DDEV directory has a parent")
+            .to_owned(),
+        config_file: config,
+        cwd: magento.to_owned(),
+        executable,
+        configuration,
+        exec_prefix,
+        project_commands,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    Configured,
+    MissingLauncher,
+    InvalidConfiguration,
+}
+
+pub(crate) struct Environment {
+    pub(crate) config_file: PathBuf,
+    pub(crate) project_root: PathBuf,
+    pub(crate) cwd: PathBuf,
+    pub(crate) executable: Option<PathBuf>,
+    pub(crate) configuration: Configuration,
+    /// Argument vector including the launcher and the trailing `--` separator.
+    pub(crate) exec_prefix: Option<Vec<String>>,
+    project_commands: Option<Value>,
+}
+
+impl Environment {
+    pub(crate) fn status(&self) -> Status {
+        if self.configuration.error.is_some() {
+            Status::InvalidConfiguration
+        } else if self.executable.is_none() {
+            Status::MissingLauncher
+        } else {
+            Status::Configured
+        }
     }
-    Some((config, report))
+
+    pub(super) fn report(&self) -> Value {
+        let status = match self.status() {
+            Status::Configured => "configured",
+            Status::MissingLauncher => "missing_launcher",
+            Status::InvalidConfiguration => "invalid_configuration",
+        };
+        let mut report = json!({
+            "runtime":"ddev","status":status,"configuration":self.configuration.report(),
+            "projectRoot":self.project_root,"cwd":self.cwd,"executable":self.executable,"runtimeProbed":false,
+        });
+        if let Some(prefix) = &self.exec_prefix {
+            let example = prefix
+                .iter()
+                .map(String::as_str)
+                .chain(["php", "-v"])
+                .map(shell_quote)
+                .collect::<Vec<_>>()
+                .join(" ");
+            report["execPrefix"] = json!(prefix);
+            report["terminalGuidance"] = json!({
+                "command":example,"cwd":self.cwd,
+                "message":"If execution needs interactive permissions, run the command in your terminal from the reported working directory."
+            });
+            report["projectCommands"] = json!(self.project_commands);
+            report["usage"] = json!(
+                "Append the intended command and arguments to execPrefix and run from cwd. The default service is web. Check runtime state before running ddev exec, which starts a stopped project."
+            );
+        }
+        report
+    }
 }
 
 #[derive(Default)]
-struct Configuration {
-    files: Vec<PathBuf>,
-    settings: BTreeMap<String, Value>,
-    sources: BTreeMap<String, PathBuf>,
+pub(crate) struct Configuration {
+    pub(crate) files: Vec<PathBuf>,
+    pub(crate) settings: BTreeMap<String, Value>,
+    pub(crate) sources: BTreeMap<String, PathBuf>,
+    pub(crate) error: Option<String>,
 }
 
 impl Configuration {
-    fn string(&self, key: &str) -> Option<&str> {
+    pub(crate) fn string(&self, key: &str) -> Option<&str> {
         self.settings
             .get(key)
             .and_then(Value::as_str)
@@ -127,13 +181,13 @@ impl Configuration {
         arguments
     }
 
-    fn report(&self, error: Option<&str>) -> Value {
+    fn report(&self) -> Value {
         let mut report = json!({
-            "status":if error.is_some() {"invalid_configuration"} else {"parsed"},
+            "status":if self.error.is_some() {"invalid_configuration"} else {"parsed"},
             "files":self.files,"settings":self.settings,"sources":self.sources,
             "coverage":"Project YAML execution settings and ordered overrides. Read global configuration, Compose overrides, hooks, and running-container state separately when needed.",
         });
-        if let Some(message) = error {
+        if let Some(message) = &self.error {
             report["message"] = json!(message);
         }
         report
@@ -187,19 +241,19 @@ impl Configuration {
             remaining -= bytes.len();
             let doc =
                 parse(&bytes).map_err(|message| format!("{message} in {}", file.display()))?;
-            self.merge(doc, &file)
+            self.merge(doc.documents().first().unwrap_or(&Yaml::Null), &file)
                 .map_err(|message| format!("{message} in {}", file.display()))?;
         }
         Ok(())
     }
 
-    fn merge(&mut self, document: Yaml, file: &Path) -> Result<(), String> {
+    fn merge(&mut self, document: &Yaml, file: &Path) -> Result<(), String> {
         let mapping = match document {
             Yaml::Hash(mapping) => mapping,
             Yaml::Null => return Ok(()),
             _ => return Err("DDEV YAML must contain a mapping".to_owned()),
         };
-        reject_merge_keys(&mapping)?;
+        reject_merge_keys(mapping)?;
         for key in SCALARS {
             if let Some(value) = mapping.get(&Yaml::String((*key).to_owned())) {
                 self.merge_scalar(key, value, file)?;
@@ -277,55 +331,94 @@ fn reject_merge_keys(mapping: &Hash) -> Result<(), String> {
     Ok(())
 }
 
-fn parse(bytes: &[u8]) -> Result<Yaml, &'static str> {
-    const INVALID: &str = "Invalid or unsupported DDEV YAML";
-    let text = std::str::from_utf8(bytes).map_err(|_| INVALID)?;
+fn parse(bytes: &[u8]) -> Result<YamlLoader, &'static str> {
+    let text = std::str::from_utf8(bytes).map_err(|_| INVALID_YAML)?;
     let mut parser = Parser::new_from_str(text);
+    let mut loader = YamlLoader::default();
     let mut depth = 0;
     let mut documents = 0;
-    let mut stream_finished = false;
     for _ in 0..MAX_YAML_EVENTS {
-        // Check the event stream before loading a tree. Error messages from the parser can contain secrets.
-        match parser.next_token().map_err(|_| INVALID)?.0 {
+        // Parser errors can include values from the configuration file.
+        let (event, position) = parser.next_token().map_err(|_| INVALID_YAML)?;
+        match event {
             Event::StreamEnd => {
-                stream_finished = true;
-                break;
+                // A loader error, such as a duplicate key, prevents the document from being emitted.
+                return (loader.documents().len() == documents)
+                    .then_some(loader)
+                    .ok_or(INVALID_YAML);
             }
             Event::DocumentStart => {
                 documents += 1;
                 if documents > 1 {
-                    return Err(INVALID);
+                    return Err(INVALID_YAML);
                 }
             }
-            Event::Alias(_) => return Err(INVALID),
-            Event::SequenceStart(_, tag) | Event::MappingStart(_, tag) => {
-                validate_tag(tag.as_ref())?;
+            Event::Alias(_) => return Err(INVALID_YAML),
+            Event::SequenceStart(..) | Event::MappingStart(..) => {
                 depth += 1;
                 if depth > MAX_YAML_DEPTH {
-                    return Err(INVALID);
+                    return Err(INVALID_YAML);
                 }
             }
             Event::SequenceEnd | Event::MappingEnd => depth -= 1,
-            Event::Scalar(_, _, _, tag) => validate_tag(tag.as_ref())?,
             _ => {}
         }
+        loader.on_event(normalize_event(event)?, position);
     }
-    if !stream_finished {
-        return Err(INVALID);
-    }
-    let docs = YamlLoader::load_from_str(text).map_err(|_| INVALID)?;
-    Ok(docs.into_iter().next().unwrap_or(Yaml::Null))
+    Err(INVALID_YAML)
 }
 
-fn validate_tag(tag: Option<&Tag>) -> Result<(), &'static str> {
-    if tag.is_some_and(|tag| {
-        tag.handle != "tag:yaml.org,2002:"
-            || !matches!(
-                tag.suffix.as_str(),
-                "str" | "int" | "float" | "bool" | "null" | "map" | "seq"
-            )
-    }) {
-        return Err("Invalid or unsupported DDEV YAML");
+fn normalize_event(event: Event) -> Result<Event, &'static str> {
+    // Aliases are rejected, so the loader need not retain copies of anchored values.
+    Ok(match event {
+        Event::Scalar(text, _, _, Some(tag)) => explicit_scalar(text, tag)?,
+        Event::Scalar(text, style, _, None) => Event::Scalar(text, style, 0, None),
+        Event::MappingStart(_, tag) => {
+            validate_collection_tag(tag.as_ref(), "map")?;
+            Event::MappingStart(0, None)
+        }
+        Event::SequenceStart(_, tag) => {
+            validate_collection_tag(tag.as_ref(), "seq")?;
+            Event::SequenceStart(0, None)
+        }
+        other => other,
+    })
+}
+
+fn explicit_scalar(text: String, tag: Tag) -> Result<Event, &'static str> {
+    let text = match core_tag(&tag)? {
+        "str" => text,
+        "bool" => {
+            Yaml::from_str(&text).as_bool().ok_or(INVALID_YAML)?;
+            text
+        }
+        "int" => Yaml::from_str(&text)
+            .as_i64()
+            .ok_or(INVALID_YAML)?
+            .to_string(),
+        "float" => {
+            Yaml::Real(text.clone()).as_f64().ok_or(INVALID_YAML)?;
+            text
+        }
+        "null" if matches!(text.as_str(), "" | "~" | "null" | "Null" | "NULL") => "null".to_owned(),
+        _ => return Err(INVALID_YAML),
+    };
+    // The loader applies explicit scalar tags to plain-style events. The parser
+    // has already decoded the text, so its original quoting is irrelevant here.
+    Ok(Event::Scalar(text, TScalarStyle::Plain, 0, Some(tag)))
+}
+
+fn validate_collection_tag(tag: Option<&Tag>, expected: &str) -> Result<(), &'static str> {
+    if let Some(tag) = tag
+        && core_tag(tag)? != expected
+    {
+        return Err(INVALID_YAML);
     }
     Ok(())
+}
+
+fn core_tag(tag: &Tag) -> Result<&str, &'static str> {
+    (tag.handle == CORE_TAG)
+        .then_some(tag.suffix.as_str())
+        .ok_or(INVALID_YAML)
 }

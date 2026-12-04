@@ -11,7 +11,7 @@ use crate::{
     project::{Project, failure},
 };
 
-mod ddev;
+pub(crate) mod ddev;
 
 const COMPOSE_FILES: &[&str] = &[
     "compose.yaml",
@@ -69,16 +69,38 @@ pub(crate) fn describe(project: &Project) -> Value {
         Ok(root) => root,
         Err(error) => return failure("invalid_configuration", &error.to_string()),
     };
+    let environment = discover(&project.path, &magento, &settings.cli_tool_candidates);
     json!({
         "status":"ok","successful":true,"projectPath":project.path,"magentoPath":magento,
         "configurationRevision":settings.revision,"configurationWritten":false,"runtimeProbed":false,
-        "description":describe_files(&project.path, &magento, &settings.cli_tool_candidates),
+        "description":describe_files(&project.path, &magento, &settings.cli_tool_candidates, &environment),
     })
 }
 
-fn describe_files(project: &Path, magento: &Path, candidates: &[String]) -> String {
+pub(crate) struct CliEnvironment {
+    pub(crate) search_roots: Vec<PathBuf>,
+    /// Ordered by wrapper kind and runtime preference.
+    pub(crate) wrappers: Vec<Wrapper>,
+    pub(crate) ddev: Option<ddev::Environment>,
+}
+
+/// Read a runtime snapshot for the canonical checkout and its configured Magento root.
+pub(crate) fn discover(project: &Path, magento: &Path, candidates: &[String]) -> CliEnvironment {
     let roots = search_roots(project, magento);
-    let wrappers = discover_wrappers(project, &roots, candidates);
+    CliEnvironment {
+        search_roots: roots.iter().map(|root| root.to_path_buf()).collect(),
+        wrappers: discover_wrappers(project, &roots, candidates),
+        ddev: ddev::discover(project, magento),
+    }
+}
+
+fn describe_files(
+    project: &Path,
+    magento: &Path,
+    candidates: &[String],
+    environment: &CliEnvironment,
+) -> String {
+    let roots = &environment.search_roots;
     let mut lines = vec![
         "Magento CLI environment".to_owned(),
         "Prefer project-local wrappers for Magento, PHP, Composer, Magerun, and environment commands.".to_owned(),
@@ -93,10 +115,11 @@ fn describe_files(project: &Path, magento: &Path, candidates: &[String]) -> Stri
             relative(project, magento)
         ));
     }
-    if let Some((config, report)) = ddev::discover(project, magento) {
+    if let Some(ddev) = &environment.ddev {
+        let report = ddev.report();
         lines.extend([
             String::new(),
-            format!("DDEV configuration: {}", config.display()),
+            format!("DDEV configuration: {}", ddev.config_file.display()),
             serde_json::to_string_pretty(&report).expect("DDEV report is serializable"),
         ]);
         if let Some(example) = report
@@ -107,7 +130,7 @@ fn describe_files(project: &Path, magento: &Path, candidates: &[String]) -> Stri
         }
     }
     lines.push(String::new());
-    if wrappers.is_empty() {
+    if environment.wrappers.is_empty() {
         lines.push("No project-local CLI wrappers were detected.".to_owned());
         lines.push(
             "Set cliToolCandidates with configure_magento_project to include custom wrappers."
@@ -115,7 +138,7 @@ fn describe_files(project: &Path, magento: &Path, candidates: &[String]) -> Stri
         );
     } else {
         lines.push("Detected wrappers:".to_owned());
-        report_wrappers(&mut lines, project, magento, &roots, &wrappers);
+        report_wrappers(&mut lines, project, magento, &environment.wrappers);
     }
     lines.join("\n")
 }
@@ -137,10 +160,11 @@ fn search_roots<'a>(project: &Path, magento: &'a Path) -> Vec<&'a Path> {
     roots
 }
 
-struct Wrapper {
-    path: PathBuf,
+pub(crate) struct Wrapper {
+    pub(crate) path: PathBuf,
+    pub(crate) cwd: PathBuf,
+    pub(crate) name: String,
     root: usize,
-    name: String,
 }
 
 fn discover_wrappers(project: &Path, roots: &[&Path], candidates: &[String]) -> Vec<Wrapper> {
@@ -203,6 +227,7 @@ fn discover_wrappers(project: &Path, roots: &[&Path], candidates: &[String]) -> 
                     path.clone(),
                     Wrapper {
                         path,
+                        cwd: root.to_path_buf(),
                         root: index,
                         name,
                     },
@@ -272,13 +297,7 @@ fn magerun_priority(wrapper: &Wrapper, candidates: &[String], project: &Path) ->
     path_rank + name_rank
 }
 
-fn report_wrappers(
-    lines: &mut Vec<String>,
-    project: &Path,
-    magento: &Path,
-    roots: &[&Path],
-    wrappers: &[Wrapper],
-) {
+fn report_wrappers(lines: &mut Vec<String>, project: &Path, magento: &Path, wrappers: &[Wrapper]) {
     let mut preferred = HashMap::new();
     for wrapper in wrappers.iter().take(MAX_REPORTED_WRAPPERS) {
         let command = format!("./{}", relative(project, &wrapper.path));
@@ -289,7 +308,7 @@ fn report_wrappers(
             &wrapper.name
         };
         let first = preferred.entry(group).or_insert_with(|| command.clone());
-        let cwd = roots[wrapper.root];
+        let cwd = &wrapper.cwd;
         let (kind, usage, example) = wrapper_help(&name);
         lines.extend([
             command.clone(),
@@ -446,5 +465,92 @@ fn shell_quote(word: &str) -> String {
         word.to_owned()
     } else {
         format!("'{}'", word.replace('\'', "'\"'\"'"))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn discovery_exposes_runtime_candidates_and_ddev_evidence() {
+        let project = TempDir::new().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let compose = root.join("shop");
+        let magento = compose.join("src");
+        let file = |path: &Path, text: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        file(&compose.join("compose.yaml"), "services: {}\n");
+        for directory in [&compose, &magento] {
+            let wrapper = directory.join("bin/magento");
+            file(&wrapper, "#!/bin/sh\nexit 0\n");
+            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let base = root.join(".ddev/config.yaml");
+        let local = root.join(".ddev/config.local.yaml");
+        file(&base, "name: shop\nworking_dir: {web: /old}\n");
+        file(&local, "working_dir: {web: '/var/www/html/with spaces'}\n");
+
+        let candidates = ["bin/magento".to_owned()];
+        let environment = discover(&root, &magento, &candidates);
+        assert_eq!(environment.search_roots, [compose.clone(), magento.clone()]);
+        let wrappers: Vec<_> = environment
+            .wrappers
+            .iter()
+            .map(|wrapper| {
+                (
+                    wrapper.name.as_str(),
+                    wrapper.path.clone(),
+                    wrapper.cwd.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            wrappers,
+            [
+                ("magento", compose.join("bin/magento"), compose),
+                ("magento", magento.join("bin/magento"), magento.clone()),
+            ]
+        );
+        let ddev = environment.ddev.unwrap();
+        assert_eq!(ddev.config_file, base);
+        assert_eq!(ddev.project_root, root);
+        assert_eq!(ddev.cwd, magento);
+        assert_eq!(ddev.configuration.files, [base.clone(), local.clone()]);
+        assert_eq!(ddev.configuration.settings["name"], json!("shop"));
+        assert_eq!(ddev.configuration.sources["name"], base);
+        assert_eq!(ddev.configuration.sources["working_dir.web"], local);
+        assert_eq!(
+            ddev.status(),
+            if ddev.executable.is_some() {
+                ddev::Status::Configured
+            } else {
+                ddev::Status::MissingLauncher
+            }
+        );
+        assert_eq!(
+            &ddev.exec_prefix.unwrap()[1..],
+            [
+                "exec",
+                "--raw",
+                "--service=web",
+                "--project=shop",
+                "--dir=/var/www/html/with spaces",
+                "--",
+            ]
+        );
+
+        file(&local, "working_dir: false\n");
+        let ddev = discover(&root, &magento, &candidates).ddev.unwrap();
+        assert_eq!(ddev.status(), ddev::Status::InvalidConfiguration);
+        assert!(ddev.configuration.error.is_some());
+        assert!(ddev.exec_prefix.is_none());
     }
 }

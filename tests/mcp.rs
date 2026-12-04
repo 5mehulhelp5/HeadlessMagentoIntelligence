@@ -606,6 +606,70 @@ fn stdio_reports_ddev_overrides_invocation_and_sources_without_probing() {
 }
 
 #[test]
+fn stdio_preserves_quoted_ddev_scalar_tags() {
+    let project = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    write_file(
+        &root,
+        ".ddev/config.yaml",
+        "name: shop\nno_project_mount: true\nworking_dir: {web: /old, db: /db}\n",
+    );
+    let file = write_file(&root, ".ddev/config.local.yaml", "");
+    let mut server = Mcp::start_with_path(&root, state.path(), Some(OsStr::new("")));
+    server.initialize();
+    assert_eq!(server.configure()["status"], "ok");
+
+    fs::write(&file, "no_project_mount: !!bool \"false\"\n").unwrap();
+    let boolean = ddev_description(&server.cli_environment());
+    fs::write(
+        &file,
+        "working_dir: {web: !!null \"null\", db: !!str \"null\"}\n",
+    )
+    .unwrap();
+    let null = ddev_description(&server.cli_environment());
+    assert_eq!(
+        (boolean["status"].as_str(), null["execPrefix"].clone()),
+        (
+            Some("missing_launcher"),
+            json!([
+                "ddev",
+                "exec",
+                "--raw",
+                "--service=web",
+                "--project=shop",
+                "--"
+            ])
+        )
+    );
+    assert_eq!(
+        boolean["configuration"]["settings"]["no_project_mount"],
+        false
+    );
+    assert_eq!(
+        boolean["configuration"]["sources"]["no_project_mount"],
+        json!(file)
+    );
+    assert_eq!(null["configuration"]["settings"]["working_dir.db"], "null");
+    for key in ["settings", "sources"] {
+        assert!(null["configuration"][key].get("working_dir.web").is_none());
+    }
+
+    fs::write(
+        &file,
+        "php_version: !!float \"8.3\"\nnodejs_version: !!int \"0x14\"\n",
+    )
+    .unwrap();
+    let versions = ddev_description(&server.cli_environment());
+    assert_eq!(versions["configuration"]["settings"]["php_version"], "8.3");
+    assert_eq!(
+        versions["configuration"]["settings"]["nodejs_version"],
+        "20"
+    );
+}
+
+#[test]
 fn stdio_reports_invalid_ddev_configuration_without_leaking_values() {
     let project = TempDir::new().unwrap();
     let state = TempDir::new().unwrap();
@@ -629,6 +693,12 @@ fn stdio_reports_invalid_ddev_configuration_without_leaking_values() {
         "working_dir: true",
         "name: false",
         "no_project_mount: 'false'",
+        "no_project_mount: !!bool \"malformed-private-value\"",
+        "working_dir: {web: !!null \"malformed-private-value\"}",
+        "nodejs_version: !!int \"malformed-private-value\"",
+        "php_version: !!float \"malformed-private-value\"",
+        "working_dir: !!map \"malformed-private-value\"",
+        "working_dir: !!seq {web: malformed-private-value}",
         "name: one\n---\nname: malformed-private-value",
         "name: \"malformed-private-value\\nnew-line\"",
     ] {
