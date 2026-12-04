@@ -1,12 +1,13 @@
 use std::{
     path::Path,
     process::{Command, ExitStatus, Stdio},
-    sync::atomic::AtomicBool,
     time::Duration,
 };
 
 #[cfg(unix)]
 use std::io::{self, Read};
+
+use crate::protocol::Cancellation;
 
 use super::{Failure, check_cancelled};
 
@@ -21,7 +22,11 @@ pub(super) struct Output {
     pub(super) stderr: Vec<u8>,
 }
 
-pub(super) fn run(argv: &[String], cwd: &Path, cancelled: &AtomicBool) -> Result<Output, Failure> {
+pub(super) fn run(
+    argv: &[String],
+    cwd: &Path,
+    cancelled: &Cancellation,
+) -> Result<Output, Failure> {
     check_cancelled(cancelled)?;
     let mut command = Command::new(&argv[0]);
     command
@@ -37,7 +42,7 @@ pub(super) fn run(argv: &[String], cwd: &Path, cancelled: &AtomicBool) -> Result
 #[cfg(unix)]
 fn capture(
     mut command: Command,
-    cancelled: &AtomicBool,
+    cancelled: &Cancellation,
     timeout: Duration,
     stdout_limit: usize,
     stderr_limit: usize,
@@ -85,7 +90,7 @@ fn capture(
 #[cfg(not(unix))]
 fn capture(
     _command: Command,
-    _cancelled: &AtomicBool,
+    _cancelled: &Cancellation,
     _timeout: Duration,
     _stdout_limit: usize,
     _stderr_limit: usize,
@@ -164,7 +169,7 @@ mod tests {
         for script in ["printf 0123456789", "printf 0123456789 >&2"] {
             let result = capture(
                 shell(script),
-                &AtomicBool::new(false),
+                &Cancellation::default(),
                 Duration::from_secs(1),
                 8,
                 8,
@@ -178,7 +183,7 @@ mod tests {
         let start = Instant::now();
         let result = capture(
             shell("/bin/sleep 15 & exit 0"),
-            &AtomicBool::new(false),
+            &Cancellation::default(),
             Duration::from_millis(100),
             8,
             8,

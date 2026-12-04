@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -10,6 +9,7 @@ use crate::{
     cli_environment::{self, is_magerun},
     discovery,
     project::Project,
+    protocol::Cancellation,
 };
 
 use self::runtime::{Candidate, Fingerprint, Plan};
@@ -49,8 +49,8 @@ impl Failure {
     }
 }
 
-fn check_cancelled(cancelled: &AtomicBool) -> Result<(), Failure> {
-    if cancelled.load(Ordering::Relaxed) {
+fn check_cancelled(cancelled: &Cancellation) -> Result<(), Failure> {
+    if cancelled.is_cancelled() {
         Err(Failure::new(
             "cancelled",
             "The metadata request was cancelled.",
@@ -70,7 +70,7 @@ impl Service {
         &mut self,
         project: &Project,
         args: &Value,
-        cancelled: &AtomicBool,
+        cancelled: &Cancellation,
     ) -> Value {
         if args["mode"] == "help" {
             return json!({
@@ -96,7 +96,7 @@ impl Service {
         &mut self,
         project: &Project,
         args: &Value,
-        cancelled: &AtomicBool,
+        cancelled: &Cancellation,
         reply: &mut Value,
     ) -> Result<(), Failure> {
         check_cancelled(cancelled)?;
@@ -331,7 +331,7 @@ impl Snapshot {
         plan: &Plan<'_>,
         fingerprint: Fingerprint,
         checked: &mut bool,
-        cancelled: &AtomicBool,
+        cancelled: &Cancellation,
     ) -> Result<Self, Failure> {
         plan.check_installation(cancelled)?;
         let version = plan.probe(
@@ -469,7 +469,7 @@ impl Snapshot {
         plan: &Plan<'_>,
         name: &str,
         checked: &mut bool,
-        cancelled: &AtomicBool,
+        cancelled: &Cancellation,
     ) -> Result<Value, Failure> {
         let name = self
             .commands
@@ -526,7 +526,7 @@ impl Snapshot {
         plan: &Plan<'_>,
         request: &Request<'_>,
         checked: &mut bool,
-        cancelled: &AtomicBool,
+        cancelled: &Cancellation,
         reply: &mut Value,
     ) -> Result<(), Failure> {
         let server = self.native_command().ok_or_else(|| {

@@ -2203,44 +2203,117 @@ esac
     fn cancelling_a_probe_keeps_the_stdio_session_alive() {
         let project = TempDir::new().unwrap();
         let state = TempDir::new().unwrap();
+        let (mut server, pid) = start_slow_probe(&project, &state);
+        cancel_probe(&mut server);
+        assert_probe_cancelled(&mut server, project.path(), pid);
+        assert_eq!(server.json(TOOL, json!({}))["status"], "detected");
+    }
+
+    #[test]
+    fn cancellation_reaches_the_active_probe_when_the_request_queue_is_full() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let (mut server, pid) = start_slow_probe(&project, &state);
+        for id in 1..=17 {
+            server.send(&json!({"jsonrpc":"2.0","id":id,"method":"ping"}).to_string());
+        }
+        cancel_probe(&mut server);
+        assert_probe_cancelled(&mut server, project.path(), pid);
+        for id in 1..=16 {
+            let response = server.receive();
+            assert_eq!(response["id"], id);
+            assert_eq!(response["result"], json!({}));
+        }
+        let rejected = server.receive();
+        assert_eq!(rejected["id"], 17);
+        assert_eq!(rejected["error"]["code"], -32000);
+        assert_eq!(server.json(TOOL, json!({}))["status"], "detected");
+    }
+
+    #[test]
+    fn stdin_eof_cancels_the_active_probe_and_discards_queued_requests() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let (mut server, pid) = start_slow_probe(&project, &state);
+        for id in 1..=17 {
+            server.send(&json!({"jsonrpc":"2.0","id":id,"method":"ping"}).to_string());
+        }
+        drop(server.input.take());
+        assert_probe_cancelled(&mut server, project.path(), pid);
+        let mut line = String::new();
+        assert_eq!(server.output.read_line(&mut line).unwrap(), 0, "{line}");
+        assert!(server.child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn exhausting_the_overload_reply_buffer_stops_the_session_and_reaps_the_probe() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let (mut server, pid) = start_slow_probe(&project, &state);
+        for id in 1..=33 {
+            server.send(&json!({"jsonrpc":"2.0","id":id,"method":"ping"}).to_string());
+        }
+        assert_probe_cancelled(&mut server, project.path(), pid);
+        let mut line = String::new();
+        assert_eq!(server.output.read_line(&mut line).unwrap(), 0, "{line}");
+        assert!(!server.child.wait().unwrap().success());
+    }
+
+    fn start_slow_probe(project: &TempDir, state: &TempDir) -> (Mcp, libc::pid_t) {
         docker(project.path());
         write_executable(
             project.path(),
             "bin/clinotty",
-            r#"#!/bin/sh
-case "$1" in
-  test) exit 0 ;;
-  php) printf '%s\n' "$$" > started; exec /bin/sleep 15 ;;
+            &r#"#!/bin/sh
+case "$1/$3" in
+  test/bin/n98-magerun2.phar) exit 0 ;;
+  php/--version)
+    printf '%s\n' "$$" > started
+    /bin/sleep 5
+    printf 'n98-magerun2 9.1.0\n'
+    ;;
+  php/list)
+    printf 'list\n' > next-probe
+    printf '%s\n' 'CATALOGUE'
+    ;;
+  *) exit 99 ;;
 esac
-"#,
+"#
+            .replace("CATALOGUE", CATALOGUE),
         );
-        let mut server = start(&project, &state, None);
+        let mut server = start(project, state, None);
         server.send(&json!({"jsonrpc":"2.0","id":"probe","method":"tools/call","params":{"name":TOOL,"arguments":{"mode":"commands"}}}).to_string());
         let deadline = Instant::now() + Duration::from_secs(3);
-        while !project.path().join("started").exists() {
+        let pid = loop {
+            if let Some(pid) = fs::read_to_string(project.path().join("started"))
+                .ok()
+                .and_then(|text| text.trim().parse::<libc::pid_t>().ok())
+            {
+                break pid;
+            }
             assert!(Instant::now() < deadline, "probe never started");
             thread::sleep(Duration::from_millis(10));
-        }
-        let cancelled = Instant::now();
+        };
+        (server, pid)
+    }
+
+    fn cancel_probe(server: &mut Mcp) {
         server.send(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"probe"}}"#);
+    }
+
+    fn assert_probe_cancelled(server: &mut Mcp, project: &Path, pid: libc::pid_t) {
         let reply = server.receive();
         assert_eq!(reply["id"], "probe");
         assert_eq!(
             serde_json::from_str::<Value>(text(&reply)).unwrap()["status"],
             "cancelled"
         );
-        assert!(cancelled.elapsed() < Duration::from_secs(3));
-        let pid = fs::read_to_string(project.path().join("started"))
-            .unwrap()
-            .trim()
-            .parse::<libc::pid_t>()
-            .unwrap();
+        assert!(!project.join("next-probe").exists());
         // A signal of zero only checks whether the launcher still exists.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         assert_eq!(
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::ESRCH)
         );
-        assert_eq!(server.json(TOOL, json!({}))["status"], "detected");
     }
 }

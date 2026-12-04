@@ -2,19 +2,21 @@ use std::{
     io::{BufRead, Write},
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, SyncSender},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, SyncSender, TrySendError},
     },
     thread,
 };
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
 use crate::{cli_environment, diagnostics, inspect, magerun, project::Project, skills};
 
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LINE_BYTES: usize = 1024 * 1024;
+const MAX_QUEUED_REQUESTS: usize = 16;
+const MAX_QUEUED_MESSAGES: usize = MAX_QUEUED_REQUESTS * 2;
 
 #[derive(Clone, Copy)]
 enum Tool {
@@ -118,7 +120,7 @@ impl Tool {
         schema
     }
 
-    fn call(self, server: &mut Server, args: &Value, cancelled: &AtomicBool) -> String {
+    fn call(self, server: &mut Server, args: &Value, cancelled: &Cancellation) -> String {
         let project = &mut server.project;
         match self {
             Self::Configure => project.configure(args).to_string(),
@@ -166,7 +168,7 @@ struct Server {
 }
 
 impl Server {
-    fn handle(&mut self, request: Value, cancelled: &AtomicBool) -> Option<Value> {
+    fn handle(&mut self, request: Value, cancelled: &Cancellation) -> Option<Value> {
         let Some(method) = request["method"]
             .as_str()
             .filter(|_| request["jsonrpc"] == "2.0")
@@ -189,7 +191,7 @@ impl Server {
         &mut self,
         method: &str,
         params: &Value,
-        cancelled: &AtomicBool,
+        cancelled: &Cancellation,
     ) -> std::result::Result<Value, (i32, String)> {
         match method {
             "initialize" if self.initialized => Err((-32600, "Already initialized".into())),
@@ -215,7 +217,7 @@ impl Server {
     fn call(
         &mut self,
         params: &Value,
-        cancelled: &AtomicBool,
+        cancelled: &Cancellation,
     ) -> std::result::Result<Value, (i32, String)> {
         let name = params["name"].as_str().unwrap_or_default();
         let empty = json!({});
@@ -272,8 +274,21 @@ fn error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
+#[derive(Default)]
+pub(crate) struct Cancellation {
+    request: AtomicBool,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl Cancellation {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.request.load(Ordering::Relaxed) || self.shutdown.load(Ordering::Acquire)
+    }
+}
+
 enum Input {
-    Request(Value, Arc<AtomicBool>),
+    Request(Value, Arc<Cancellation>),
+    Overloaded(Value),
     Error(&'static str),
 }
 
@@ -289,15 +304,27 @@ pub fn serve(
         initialized: false,
         magerun: magerun::Service::default(),
     };
-    let (sender, receiver) = mpsc::sync_channel(16);
-    thread::spawn(move || {
-        if let Err(failure) = read_inputs(input, &sender) {
-            let _ = sender.send(Err(failure));
-        }
-    });
+    let (sender, receiver) = mpsc::sync_channel(MAX_QUEUED_MESSAGES);
+    let queued = Arc::new(AtomicUsize::new(0));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let reader = {
+        let queued = Arc::clone(&queued);
+        let shutdown = Arc::clone(&shutdown);
+        thread::spawn(move || {
+            let result = read_inputs(input, &sender, &queued, &shutdown);
+            // EOF and input errors cancel active work before closing the channel.
+            shutdown.store(true, Ordering::Release);
+            result
+        })
+    };
     for input in receiver {
-        let reply = match input? {
+        queued.fetch_sub(1, Ordering::Relaxed);
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        let reply = match input {
             Input::Request(request, cancelled) => server.handle(request, &cancelled),
+            Input::Overloaded(id) => Some(error(id, -32000, "Server request queue is full")),
             Input::Error(message) => Some(error(Value::Null, -32700, message)),
         };
         if let Some(reply) = reply {
@@ -306,44 +333,67 @@ pub fn serve(
             output.flush()?;
         }
     }
-    Ok(())
+    reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("MCP input reader failed"))?
 }
 
-fn read_inputs(mut input: impl BufRead, sender: &SyncSender<Result<Input>>) -> Result<()> {
-    // Registration belongs to the reader. Weak tokens expire when the dispatcher
-    // completes a request, so even reused request IDs have no stale active token.
-    let mut pending = Vec::<(Value, Weak<AtomicBool>)>::new();
+fn read_inputs(
+    mut input: impl BufRead,
+    sender: &SyncSender<Input>,
+    queued: &AtomicUsize,
+    shutdown: &Arc<AtomicBool>,
+) -> Result<()> {
+    // Weak request tokens expire after dispatch. Every token observes the
+    // same shutdown flag, even if a probe is already running.
+    let mut pending = Vec::<(Value, Weak<Cancellation>)>::new();
     let mut line = Vec::new();
     while let Some(overflow) = read_line(&mut input, &mut line)? {
         let message = if overflow {
             Input::Error("Request exceeds size limit")
         } else if let Ok(request) = serde_json::from_slice::<Value>(&line) {
             if request["jsonrpc"] == "2.0"
-                && request["method"] == "notifications/cancelled"
+                && request["method"].is_string()
                 && request.get("id").is_none()
             {
-                if let Some(id) = request["params"].get("requestId") {
+                if request["method"] == "notifications/cancelled"
+                    && let Some(id) = request["params"].get("requestId")
+                {
                     for (request_id, token) in &pending {
                         if request_id == id
                             && let Some(token) = token.upgrade()
                         {
-                            token.store(true, Ordering::Relaxed);
+                            token.request.store(true, Ordering::Relaxed);
                         }
                     }
                 }
                 continue;
             }
-            let cancelled = Arc::new(AtomicBool::new(false));
-            pending.retain(|(_, token)| token.strong_count() > 0);
-            if let Some(id) = request.get("id") {
-                pending.push((id.clone(), Arc::downgrade(&cancelled)));
+
+            if queued.load(Ordering::Relaxed) >= MAX_QUEUED_REQUESTS {
+                Input::Overloaded(request["id"].clone())
+            } else {
+                let cancelled = Arc::new(Cancellation {
+                    request: AtomicBool::new(false),
+                    shutdown: Arc::clone(shutdown),
+                });
+                pending.retain(|(_, token)| token.strong_count() > 0);
+                if let Some(id) = request.get("id") {
+                    pending.push((id.clone(), Arc::downgrade(&cancelled)));
+                }
+                Input::Request(request, cancelled)
             }
-            Input::Request(request, cancelled)
         } else {
             Input::Error("Invalid JSON")
         };
-        if sender.send(Ok(message)).is_err() {
-            break;
+
+        // Reserve bounded capacity for overload replies. If it is exhausted,
+        // close the session so the reader can cancel the probe and exit.
+        queued.fetch_add(1, Ordering::Relaxed);
+        match sender.try_send(message) {
+            Ok(()) => {}
+            Err(TrySendError::Disconnected(_)) => break,
+            Err(TrySendError::Full(_)) => bail!("MCP response queue is full"),
         }
     }
     Ok(())
@@ -367,5 +417,34 @@ fn read_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<Op
         if newline.is_some() {
             return Ok(Some(overflow));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, BufReader, Read};
+
+    use super::*;
+
+    #[test]
+    fn reports_an_input_error_on_shutdown() {
+        struct BrokenInput;
+
+        impl Read for BrokenInput {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "test input failure",
+                ))
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let project = Project::open(directory.path(), &directory.path().join("state")).unwrap();
+        let result = serve(project, BufReader::new(BrokenInput), Vec::new());
+        assert_eq!(
+            result.unwrap_err().downcast::<io::Error>().unwrap().kind(),
+            io::ErrorKind::ConnectionReset
+        );
     }
 }

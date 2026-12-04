@@ -4,7 +4,6 @@ use std::{
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
     time::SystemTime,
 };
 
@@ -12,6 +11,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::cli_environment::{self, Wrapper, confined, ddev, executable, is_magerun, readable};
+
+use crate::protocol::Cancellation;
 
 use super::{Failure, process};
 
@@ -167,7 +168,7 @@ impl Plan<'_> {
         }
     }
 
-    pub(super) fn check_installation(&self, cancelled: &AtomicBool) -> Result<(), Failure> {
+    pub(super) fn check_installation(&self, cancelled: &Cancellation) -> Result<(), Failure> {
         if let Runtime::Docker { launcher, target } = &self.runtime {
             let argv = [
                 path_string(launcher)?,
@@ -194,7 +195,7 @@ impl Plan<'_> {
         &self,
         arguments: &[&str],
         ddev_checked: &mut bool,
-        cancelled: &AtomicBool,
+        cancelled: &Cancellation,
     ) -> Result<Vec<u8>, Failure> {
         if let Runtime::Ddev(ddev) = self.runtime
             && !*ddev_checked
