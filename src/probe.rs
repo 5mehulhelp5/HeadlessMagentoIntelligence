@@ -7,22 +7,60 @@ use std::{
 #[cfg(unix)]
 use std::io::{self, Read};
 
-use crate::protocol::Cancellation;
+use serde_json::{Value, json};
 
-use super::{Failure, check_cancelled};
+use crate::{cli_environment::ddev, protocol::Cancellation};
+
+#[derive(Debug)]
+pub(crate) struct Failure {
+    pub(crate) status: &'static str,
+    pub(crate) message: String,
+}
+
+impl Failure {
+    pub(crate) fn new(status: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn unavailable() -> Self {
+        Self::new(
+            "runtime_unavailable",
+            "The selected runtime could not complete its diagnostic probe.",
+        )
+    }
+
+    pub(crate) fn apply(self, reply: &mut Value) {
+        reply["status"] = json!(self.status);
+        reply["message"] = json!(self.message);
+    }
+}
+
+pub(crate) fn check_cancelled(cancelled: &Cancellation) -> Result<(), Failure> {
+    if cancelled.is_cancelled() {
+        Err(Failure::new(
+            "cancelled",
+            "The diagnostic request was cancelled.",
+        ))
+    } else {
+        Ok(())
+    }
+}
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_STDOUT: usize = 4 * 1024 * 1024;
 const MAX_STDERR: usize = 64 * 1024;
 
 #[derive(Debug)]
-pub(super) struct Output {
-    pub(super) status: ExitStatus,
-    pub(super) stdout: Vec<u8>,
-    pub(super) stderr: Vec<u8>,
+pub(crate) struct Output {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
 }
 
-pub(super) fn run(
+pub(crate) fn run(
     argv: &[String],
     cwd: &Path,
     cancelled: &Cancellation,
@@ -39,6 +77,65 @@ pub(super) fn run(
     capture(command, cancelled, PROBE_TIMEOUT, MAX_STDOUT, MAX_STDERR)
 }
 
+pub(crate) fn require_ddev_running(
+    ddev: &ddev::Environment,
+    cancelled: &Cancellation,
+) -> Result<(), Failure> {
+    let executable = ddev
+        .executable
+        .as_deref()
+        .and_then(Path::to_str)
+        .ok_or_else(|| {
+            Failure::new(
+                "missing_launcher",
+                "DDEV was configured, but its executable is unavailable on PATH.",
+            )
+        })?;
+    let mut argv = vec![
+        executable.to_owned(),
+        "describe".into(),
+        "--skip-hooks".into(),
+        "--json-output".into(),
+    ];
+    if let Some(name) = ddev.configuration.string("name") {
+        // Use the positional name expected by DDEV, treating it as data.
+        if name.starts_with('-') {
+            return Err(Failure::new(
+                "invalid_configuration",
+                "The DDEV project name cannot start with a hyphen.",
+            ));
+        }
+        argv.push(name.to_owned());
+    }
+    let result = run(&argv, &ddev.project_root, cancelled)?;
+    let status = [&result.stdout, &result.stderr]
+        .into_iter()
+        .flat_map(|stream| stream.split(|byte| *byte == b'\n'))
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .find_map(|line| {
+            line.pointer("/raw/status")
+                .and_then(Value::as_str)
+                .filter(|status| !status.is_empty())
+                .map(str::to_owned)
+        });
+    match status.as_deref() {
+        Some("running") if result.status.success() => (),
+        Some(status) if status != "running" => {
+            return Err(Failure::new(
+                "environment_not_running",
+                "DDEV did not report a running project. Check its status before retrying.",
+            ));
+        }
+        _ => {
+            return Err(Failure::new(
+                "runtime_unavailable",
+                "DDEV could not report project status with hooks disabled.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn capture(
     mut command: Command,
@@ -51,7 +148,7 @@ fn capture(
 
     let mut child = command.process_group(0).spawn().map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
-            Failure::new("missing_launcher", "The metadata launcher was not found.")
+            Failure::new("missing_launcher", "The probe launcher was not found.")
         } else {
             Failure::unavailable()
         }
@@ -63,7 +160,7 @@ fn capture(
         loop {
             check_cancelled(cancelled)?;
             if started.elapsed() >= timeout {
-                return Err(Failure::new("timeout", "The metadata probe timed out."));
+                return Err(Failure::new("timeout", "The diagnostic probe timed out."));
             }
             stdout.drain()?;
             stderr.drain()?;
@@ -97,7 +194,7 @@ fn capture(
 ) -> Result<Output, Failure> {
     Err(Failure::new(
         "runtime_unavailable",
-        "Metadata probes require a Unix host.",
+        "Diagnostic probes require a Unix host.",
     ))
 }
 
@@ -137,7 +234,7 @@ impl<R: Read + std::os::fd::AsRawFd> Pipe<R> {
                 Ok(_) => {
                     return Err(Failure::new(
                         "output_limit",
-                        "The metadata probe exceeded its output limit.",
+                        "The diagnostic probe exceeded its output limit.",
                     ));
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,

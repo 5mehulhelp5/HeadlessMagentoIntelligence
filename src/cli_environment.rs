@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    fs, io,
+    env, fs, io,
     path::{Component, Path, PathBuf},
 };
 
@@ -147,17 +147,19 @@ fn search_roots<'a>(project: &Path, magento: &'a Path) -> Vec<&'a Path> {
     let compose = magento
         .ancestors()
         .take_while(|path| path.starts_with(project))
-        .find(|path| {
-            COMPOSE_FILES
-                .iter()
-                .any(|name| confined(project, &path.join(name)).is_some_and(|path| path.is_file()))
-        });
+        .find(|path| has_compose(project, path));
     let mut roots = Vec::new();
     if let Some(directory) = compose.filter(|path| *path != magento) {
         roots.push(directory);
     }
     roots.push(magento);
     roots
+}
+
+pub(crate) fn has_compose(project: &Path, root: &Path) -> bool {
+    COMPOSE_FILES
+        .iter()
+        .any(|name| confined(project, &root.join(name)).is_some_and(|path| path.is_file()))
 }
 
 pub(crate) struct Wrapper {
@@ -466,6 +468,32 @@ pub(crate) fn shell_quote(word: &str) -> String {
     } else {
         format!("'{}'", word.replace('\'', "'\"'\"'"))
     }
+}
+
+pub(crate) fn php_shebang(line: &str) -> Option<(&str, bool)> {
+    let mut words = line.strip_prefix("#!")?.split_ascii_whitespace();
+    let interpreter = words.next()?;
+    let (binary, env_php) = if interpreter == "/usr/bin/env" {
+        (words.next()?, true)
+    } else {
+        (Path::new(interpreter).file_name()?.to_str()?, false)
+    };
+    let suffix = binary.strip_prefix("php")?;
+    (Path::new(interpreter).is_absolute()
+        && suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        && words.next().is_none())
+    .then_some((if env_php { binary } else { interpreter }, env_php))
+}
+
+pub(crate) fn find_executable(name: &str) -> Option<PathBuf> {
+    env::var_os("PATH").and_then(|path| {
+        env::split_paths(&path)
+            .filter(|directory| directory.is_absolute())
+            .map(|directory| directory.join(name))
+            .find(|launcher| launcher.is_file() && executable(launcher))
+    })
 }
 
 #[cfg(all(test, unix))]

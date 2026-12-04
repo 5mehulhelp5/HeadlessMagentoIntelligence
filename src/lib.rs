@@ -4,7 +4,9 @@ mod discovery;
 mod index;
 mod inspect;
 mod magerun;
+mod maintenance;
 
+mod probe;
 mod project;
 mod protocol;
 mod skills;

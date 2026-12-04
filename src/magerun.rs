@@ -8,57 +8,19 @@ use serde_json::{Value, json};
 use crate::{
     cli_environment::{self, is_magerun},
     discovery,
+    probe::{Failure, check_cancelled},
     project::Project,
     protocol::Cancellation,
 };
 
 use self::runtime::{Candidate, Fingerprint, Plan};
 
-mod process;
 mod runtime;
 
 const CACHE_AGE: Duration = Duration::from_secs(300);
 const PROBE_FLAGS: &[&str] = &["--no-ansi", "--no-interaction"];
 const MCP_COMMANDS: &[&str] = &["mcp:server:start", "magerun:mcp:server"];
 const SKILL: &str = "Call magento_skills to check the bundled magento-magerun skill. Verify the runtime before use.";
-
-#[derive(Debug)]
-struct Failure {
-    status: &'static str,
-    message: String,
-}
-
-impl Failure {
-    fn new(status: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            status,
-            message: message.into(),
-        }
-    }
-
-    fn unavailable() -> Self {
-        Self::new(
-            "runtime_unavailable",
-            "The selected runtime could not complete its metadata probe.",
-        )
-    }
-
-    fn apply(self, reply: &mut Value) {
-        reply["status"] = json!(self.status);
-        reply["message"] = json!(self.message);
-    }
-}
-
-fn check_cancelled(cancelled: &Cancellation) -> Result<(), Failure> {
-    if cancelled.is_cancelled() {
-        Err(Failure::new(
-            "cancelled",
-            "The metadata request was cancelled.",
-        ))
-    } else {
-        Ok(())
-    }
-}
 
 #[derive(Default)]
 pub(crate) struct Service {
