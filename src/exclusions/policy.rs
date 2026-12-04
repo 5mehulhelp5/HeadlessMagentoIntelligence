@@ -1,3 +1,5 @@
+use serde::Serialize;
+
 use std::{
     collections::BTreeSet,
     fs,
@@ -38,8 +40,9 @@ const ADDITIONAL: &str = "User-configured project output directory";
 const MAX_SCAN_ENTRIES: usize = 250_000;
 const MAX_DISCOVERED_CACHES: usize = 1024;
 pub(super) const MAX_PATHS: usize = 256;
+pub(super) const MAX_MANAGED_PATHS: usize = MAX_PATHS + MAX_DISCOVERED_CACHES + DEFAULTS.len();
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Policy {
     pub(super) active: bool,
     pub(super) additional: Vec<String>,
@@ -63,12 +66,14 @@ impl Policy {
         if !self.active {
             return scope;
         }
+        let protected = protected_paths(project, magento);
         let mut seen = BTreeSet::new();
         let mut add = |scope: &mut Scope, path: PathBuf, relative: &str, reason, cache| {
             if seen.insert(path.clone()) {
-                match validate(project, magento, &path, cache) {
-                    Ok(exists) => scope.entries.push(Entry {
+                match validate(project, magento, &protected, &path, cache) {
+                    Ok((canonical, exists)) => scope.entries.push(Entry {
                         path,
+                        canonical,
                         relative: relative.into(),
                         reason,
                         exists,
@@ -109,6 +114,7 @@ impl Policy {
                 Err(reason) => scope.skipped.push(Skipped::new(raw, reason)),
             }
         }
+        scope.protected = protected;
         scope
     }
 }
@@ -116,12 +122,14 @@ impl Policy {
 #[derive(Default)]
 pub(crate) struct Scope {
     active: bool,
+    protected: Vec<(&'static str, PathBuf)>,
     pub(super) entries: Vec<Entry>,
     pub(super) skipped: Vec<Skipped>,
 }
 
 pub(super) struct Entry {
     pub(super) path: PathBuf,
+    canonical: PathBuf,
     pub(super) relative: String,
     pub(super) reason: &'static str,
     pub(super) exists: bool,
@@ -144,12 +152,37 @@ impl Skipped {
 impl Scope {
     pub(crate) fn excludes(&self, magento: &Path, path: &Path, canonical: &Path) -> bool {
         self.active
-            && (self
-                .entries
-                .iter()
-                .any(|entry| path.starts_with(&entry.path) || canonical.starts_with(&entry.path))
-                || under_local_cache(magento, path)
-                || under_local_cache(magento, canonical))
+            && ([path, canonical].into_iter().any(|candidate| {
+                self.entries.iter().any(|entry| {
+                    candidate.starts_with(&entry.path) || candidate.starts_with(&entry.canonical)
+                }) || self.under_local_cache(magento, candidate)
+            }))
+    }
+
+    /// Keep events on the rule itself visible so creating or replacing a
+    /// directory or a symlink can change the next scope.
+    pub(crate) fn ignores_event(&self, magento: &Path, path: &Path) -> bool {
+        self.active
+            && (self.entries.iter().any(|entry| {
+                (path != entry.path && path.starts_with(&entry.path))
+                    || (path != entry.canonical && path.starts_with(&entry.canonical))
+            }) || path
+                .parent()
+                .is_some_and(|parent| self.under_local_cache(magento, parent)))
+    }
+    fn under_local_cache(&self, magento: &Path, path: &Path) -> bool {
+        path.ancestors()
+            .take_while(|ancestor| *ancestor != magento && ancestor.starts_with(magento))
+            .any(|ancestor| {
+                ancestor.file_name().is_some_and(|name| name == ".cache")
+                    && !self
+                        .protected
+                        .iter()
+                        .any(|(_, protected)| protected.starts_with(ancestor))
+                    && ancestor
+                        .symlink_metadata()
+                        .is_ok_and(|metadata| metadata.is_dir())
+            })
     }
 }
 
@@ -174,18 +207,45 @@ pub(super) fn normalize(raw: &str) -> Result<String, &'static str> {
     Ok(parts.join("/"))
 }
 
-fn validate(project: &Path, magento: &Path, path: &Path, cache: bool) -> Result<bool, String> {
-    validate_scope(project, magento, path, cache, false)?;
+fn protected_paths(project: &Path, magento: &Path) -> Vec<(&'static str, PathBuf)> {
+    let mut paths = Vec::new();
+    for &directory in PROTECTED {
+        let logical = magento.join(directory);
+        if let Ok((canonical, _)) = canonical_candidate(project, &logical)
+            && canonical != logical
+        {
+            paths.push((directory, canonical));
+        }
+        paths.push((directory, logical));
+    }
+    paths
+}
+
+fn validate(
+    project: &Path,
+    magento: &Path,
+    protected: &[(&str, PathBuf)],
+    path: &Path,
+    cache: bool,
+) -> Result<(PathBuf, bool), String> {
+    validate_scope(project, magento, protected, path, cache, false)?;
     let (canonical, exists) = canonical_candidate(project, path)?;
     if canonical != path {
-        validate_scope(project, magento, &canonical, false, true)?;
+        // A real .cache directory reached through a symlinked parent is still
+        // a cache. A .cache symlink to a protected source directory is not.
+        let cache = cache
+            && path
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_dir());
+        validate_scope(project, magento, protected, &canonical, cache, true)?;
     }
-    Ok(exists)
+    Ok((canonical, exists))
 }
 
 fn validate_scope(
     project: &Path,
     magento: &Path,
+    protected_paths: &[(&str, PathBuf)],
     path: &Path,
     cache: bool,
     canonical: bool,
@@ -214,9 +274,8 @@ fn validate_scope(
         }
         .into());
     }
-    for directory in PROTECTED {
-        let protected = magento.join(directory);
-        if !cache && path.starts_with(&protected) {
+    for (directory, protected) in protected_paths {
+        if path.starts_with(protected) && (!cache || path == protected) {
             let reason = if canonical {
                 "Symlink points to protected source directory"
             } else {
@@ -271,24 +330,17 @@ fn canonical_candidate(project: &Path, path: &Path) -> Result<(PathBuf, bool), S
     Err("Cannot resolve project directory".into())
 }
 
-fn under_local_cache(magento: &Path, path: &Path) -> bool {
-    path.ancestors()
-        .take_while(|ancestor| *ancestor != magento && ancestor.starts_with(magento))
-        .any(|ancestor| {
-            ancestor.file_name().is_some_and(|name| name == ".cache")
-                && ancestor
-                    .symlink_metadata()
-                    .is_ok_and(|metadata| metadata.is_dir())
-        })
-}
-
-pub(super) fn cache_directories(magento: &Path) -> (Vec<String>, Vec<Skipped>) {
-    let mut pending = vec![magento.to_owned()];
+pub(super) fn cache_directories(project: &Path, magento: &Path) -> (Vec<String>, Vec<Skipped>) {
+    let mut pending = BTreeSet::from([(magento.to_owned(), magento.to_owned())]);
+    let mut directories = BTreeSet::new();
     let mut caches = BTreeSet::new();
     let mut skipped = Vec::new();
     let mut visited = 0;
-    'scan: while let Some(directory) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&directory) else {
+    'scan: while let Some((directory, target)) = pending.pop_first() {
+        if !directories.insert(target.clone()) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&target) else {
             if skipped.len() < MAX_DISCOVERED_CACHES {
                 skipped.push(Skipped::new(
                     directory.display().to_string(),
@@ -307,23 +359,32 @@ pub(super) fn cache_directories(magento: &Path) -> (Vec<String>, Vec<Skipped>) {
                 break 'scan;
             }
             let Ok(entry) = entry else { continue };
-            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                continue;
-            }
-            let path = entry.path();
+            let name = entry.file_name();
+            let path = directory.join(&name);
             let relative = path.strip_prefix(magento).ok().and_then(Path::to_str);
             if relative.is_some_and(|relative| DEFAULTS.iter().any(|(rule, _)| *rule == relative))
-                || entry.file_name() == ".git"
-                || entry.file_name() == ".idea"
+                || name == ".git"
+                || name == ".idea"
             {
                 continue;
             }
-            if entry.file_name() == ".cache" {
-                if let Some(relative) = relative {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if name == ".cache" {
+                if kind.is_dir()
+                    && let Some(relative) = relative
+                {
                     caches.insert(relative.into());
                 }
-            } else {
-                pending.push(path);
+            } else if kind.is_dir() {
+                pending.insert((path, entry.path()));
+            } else if kind.is_symlink()
+                && let Ok(target) = entry.path().canonicalize()
+                && target.starts_with(project)
+                && target.is_dir()
+            {
+                pending.insert((path, target));
             }
         }
     }

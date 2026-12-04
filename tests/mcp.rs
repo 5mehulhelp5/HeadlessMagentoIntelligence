@@ -3141,6 +3141,11 @@ mod exclusions {
                 .call(STATUS, json!({}))
                 .contains("Pending index refresh: no")
         );
+        assert!(
+            editor
+                .call(STATUS, json!({}))
+                .contains("Pending index refresh: no")
+        );
     }
 
     #[cfg(unix)]
@@ -3174,5 +3179,180 @@ mod exclusions {
         );
         assert!(preview.contains("URLs to add: 0"), "{preview}");
         assert_eq!(server.module("Acme_Module")["total"], 1);
+    }
+    #[test]
+    fn configuration_only_refresh_releases_its_writer() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        write_module(project.path(), "src/app/code/Acme/Module", "Acme_Module");
+        let mut editor = Mcp::start(project.path(), state.path());
+        editor.initialize();
+        assert_eq!(editor.configure()["status"], "ok");
+        let applied = editor.call(CONFIGURE, json!({"additionalPaths":[".runtime"]}));
+        assert!(applied.contains("Pending index refresh: no"), "{applied}");
+        assert!(
+            editor
+                .call(STATUS, json!({}))
+                .contains("Pending index refresh: no")
+        );
+        let mut reader = Mcp::start(project.path(), state.path());
+        reader.initialize();
+        assert_eq!(reader.module("Acme_Module")["status"], "ok");
+    }
+
+    #[test]
+    fn reset_remembers_managed_paths_after_the_magento_root_moves() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        fs::create_dir(project.path().join("src")).unwrap();
+        let mut editor = Mcp::start(project.path(), state.path());
+        editor.initialize();
+        assert_eq!(editor.configure()["status"], "ok");
+        let applied = editor.call(CONFIGURE, json!({"additionalPaths":[".runtime"]}));
+        assert!(
+            applied.contains("Resolved effective exclusions (10):"),
+            "{applied}"
+        );
+        fs::rename(project.path().join("src"), project.path().join("moved")).unwrap();
+        let reset = editor.call(CONFIGURE, json!({"action":"reset"}));
+        assert!(reset.contains("Removed managed exclusions: 10"), "{reset}");
+        assert!(reset.contains("/.runtime"), "{reset}");
+        assert!(reset.contains("/src/var/cache"), "{reset}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclusion_aliases_protect_vendor_keep_composer_layout_and_report_linked_caches() {
+        use std::os::unix::fs::symlink;
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_file(
+            root,
+            "configs/manifest.json",
+            r#"{"config":{"vendor-dir":"components"}}"#,
+        );
+        write_module(root, "releases/one/components/acme/hidden", "Acme_Hidden");
+        write_module(root, "releases/one/components/acme/visible", "Acme_Visible");
+        write_module(root, "shared/packages/acme/stale", "Acme_Stale");
+        write_module(root, "shared/packages/.cache/test", "Acme_Cached");
+        symlink("releases/one", root.join("current")).unwrap();
+        symlink(
+            "../../configs/manifest.json",
+            root.join("releases/one/composer.json"),
+        )
+        .unwrap();
+        symlink("../../shared/packages", root.join("releases/one/vendor")).unwrap();
+        let mut server = Mcp::start(root, state.path());
+        server.initialize();
+        let configured = server.json(
+            "configure_magento_project",
+            json!({"action":"configure","magentoPath":"current","enabled":true}),
+        );
+        assert_eq!(configured["status"], "ok");
+        let before = server.module("Acme_");
+        assert_eq!(before["total"], 2, "{before}");
+        let update = server.call(
+            CONFIGURE,
+            json!({"action":"apply","additionalPaths":[
+                "current/components/acme/hidden","configs","shared/packages"
+            ]}),
+        );
+        assert!(
+            update.contains("protected source directory: vendor")
+                || update.contains("protected directory: vendor"),
+            "{update}"
+        );
+        assert!(update.contains("Added exclusions (2):"), "{update}");
+        let result = server.module("Acme_");
+        assert_eq!(result["total"], 1, "{result}");
+        assert_eq!(result["records"][0]["module"], "Acme_Visible", "{result}");
+        let status = server.call(STATUS, json!({}));
+        assert!(
+            status.contains("vendor/.cache — Local tool cache [exists]"),
+            "{status}"
+        );
+
+        // Restore the default vendor directory and verify both that the
+        // protected alias still indexes and that its cache rule is effective.
+        write_file(root, "configs/manifest.json", "{}");
+        await_reply(
+            || server.module("Acme_Stale"),
+            |result| result["total"] == 1,
+        );
+        assert_eq!(server.module("Acme_Cached")["status"], "no_matches");
+        server.call(CONFIGURE, json!({"action":"reset"}));
+        assert_eq!(server.module("Acme_Cached")["total"], 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_cache_rule_cannot_hide_a_resolved_protected_root() {
+        use std::os::unix::fs::symlink;
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        write_module(
+            project.path(),
+            "src/shared/.cache/acme/module",
+            "Acme_Protected",
+        );
+        symlink("shared/.cache", project.path().join("src/vendor")).unwrap();
+        let mut server = Mcp::start(project.path(), state.path());
+        server.initialize();
+        assert_eq!(server.configure()["status"], "ok");
+        assert_eq!(server.module("Acme_Protected")["total"], 1);
+        let status = server.call(STATUS, json!({}));
+        assert!(
+            status.contains("shared/.cache (Matches protected source directory: vendor)"),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn excluded_log_writes_do_not_make_warm_lookups_unavailable() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let path = write_file(project.path(), "src/var/log/system.log", "");
+        for number in 0..800 {
+            write_module(
+                project.path(),
+                &format!("src/app/code/Acme/Module{number}"),
+                &format!("Acme_Module{number}"),
+            );
+        }
+        let mut server = Mcp::start(project.path(), state.path());
+        server.initialize();
+        assert_eq!(server.configure()["status"], "ok");
+        assert_eq!(server.module("Acme_Module700")["total"], 1);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let noisy = thread::spawn(move || {
+            let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !flag.load(Ordering::Relaxed) && Instant::now() < deadline {
+                writeln!(file, "log").unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        thread::sleep(Duration::from_millis(1200));
+        let lookup = server.module("Acme_Module700");
+        write_module(
+            project.path(),
+            "src/app/code/Acme/Module700",
+            "Acme_Renamed",
+        );
+        let updated = await_reply(
+            || server.module("Acme_Renamed"),
+            |reply| reply["total"] == 1,
+        );
+        stop.store(true, Ordering::Relaxed);
+        noisy.join().unwrap();
+        assert_eq!(updated["records"][0]["module"], "Acme_Renamed");
+        assert_eq!(lookup["status"], "ok", "{lookup}");
     }
 }

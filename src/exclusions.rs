@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::{
     discovery,
+    index::Index,
     project::{Project, Settings},
     protocol::Cancellation,
 };
@@ -18,6 +19,7 @@ mod policy;
 
 pub(crate) use policy::{Policy, Scope};
 pub(crate) const MAX_PATHS: usize = policy::MAX_PATHS;
+pub(crate) const MAX_MANAGED_PATHS: usize = policy::MAX_MANAGED_PATHS;
 
 const INVALID_ROOT: &str = "Error: Magento installation path is not configured or is invalid. Configure a valid Magento path before exclusions can be applied.";
 
@@ -68,7 +70,7 @@ pub(crate) fn status(project: &Project) -> String {
     };
     let policy = policy(&settings);
     let (caches, skipped) = if policy.active {
-        cache_directories(&root)
+        cache_directories(&project.path, &root)
     } else {
         (Vec::new(), Vec::new())
     };
@@ -117,10 +119,13 @@ pub(crate) fn status(project: &Project) -> String {
         scope.entries.len()
     ));
     let refresh_pending = settings.enabled
-        && project
-            .index
-            .as_ref()
-            .is_none_or(|index| index.root() != root || index.exclusion_refresh_pending(&policy));
+        && match project.index.as_ref().filter(|index| index.root() == root) {
+            Some(index) => index.exclusion_refresh_pending(&policy),
+            None => !project
+                .index_database(&root)
+                .and_then(|database| Index::has_committed_policy(&database, &policy))
+                .unwrap_or(false),
+        };
     lines.push(pending_line(refresh_pending));
     lines.join("\n")
 }
@@ -185,18 +190,39 @@ pub(crate) fn configure(project: &mut Project, args: &Value, cancelled: &Cancell
     let (caches, cache_skipped) = root
         .as_deref()
         .filter(|_| previous_policy.active || proposed_policy.active)
-        .map_or_else(|| (Vec::new(), Vec::new()), cache_directories);
+        .map_or_else(
+            || (Vec::new(), Vec::new()),
+            |root| cache_directories(&project.path, root),
+        );
     let current = plan(project, root.as_deref(), &previous_policy, &caches);
     let mut proposed = plan(project, root.as_deref(), &proposed_policy, &caches);
     proposed.skipped.extend(cache_skipped);
     proposed.skipped.extend(skipped);
-    let changes = Delta::new(&current, &proposed);
+    let current_paths = if root.is_some() {
+        current
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_path())
+            .collect::<Vec<_>>()
+    } else {
+        before
+            .managed_exclusion_paths
+            .iter()
+            .map(PathBuf::as_path)
+            .collect()
+    };
+    let changes = Delta::new(&current_paths, &proposed);
     if preview {
         return format_preview(&after, &proposed, &changes);
     }
     if cancelled.is_cancelled() {
         return "Error: Indexing exclusion change cancelled.".into();
     }
+    after.managed_exclusion_paths = proposed
+        .entries
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect();
     if after != before
         && let Err(error) = after
             .advance_revision()
@@ -251,9 +277,17 @@ fn refresh(
     if cancelled.is_cancelled() {
         return Ok(false);
     }
-    project
-        .index(root, policy)?
-        .ensure_fresh(Duration::from_secs(5))
+    let had_writer = project
+        .index
+        .as_ref()
+        .is_some_and(|index| index.root() == root);
+    let result = project
+        .index(root, policy)
+        .and_then(|index| index.ensure_fresh(Duration::from_secs(5)));
+    if !had_writer {
+        project.index = None;
+    }
+    result
 }
 
 struct Delta<'a> {
@@ -263,12 +297,8 @@ struct Delta<'a> {
 }
 
 impl<'a> Delta<'a> {
-    fn new(current: &'a Scope, proposed: &'a Scope) -> Self {
-        let current_paths = current
-            .entries
-            .iter()
-            .map(|entry| entry.path.as_path())
-            .collect::<BTreeSet<_>>();
+    fn new(current: &[&'a Path], proposed: &'a Scope) -> Self {
+        let current_paths = current.iter().copied().collect::<BTreeSet<_>>();
         let proposed_paths = proposed
             .entries
             .iter()
@@ -280,9 +310,8 @@ impl<'a> Delta<'a> {
             .map(|entry| entry.path.as_path())
             .partition(|path| current_paths.contains(path));
         let removed = current
-            .entries
             .iter()
-            .map(|entry| entry.path.as_path())
+            .copied()
             .filter(|path| !proposed_paths.contains(path))
             .collect();
         Self {

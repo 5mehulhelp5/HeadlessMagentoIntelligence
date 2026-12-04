@@ -55,12 +55,7 @@ pub(crate) fn resolve_root(project: &Path, path: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-fn source_target(
-    project: &Path,
-    magento: &Path,
-    path: &Path,
-    scope: &Scope,
-) -> io::Result<Option<PathBuf>> {
+fn confined_target(project: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
     let target = match path.canonicalize() {
         Ok(target) => target,
         Err(error)
@@ -71,10 +66,24 @@ fn source_target(
         }
         Err(error) => return Err(error),
     };
-    if !target.starts_with(project)
-        || !path.starts_with(project)
-        || scope.excludes(magento, path, &target)
-    {
+    Ok((target.starts_with(project) && path.starts_with(project)).then_some(target))
+}
+
+pub(crate) fn composer_manifest(project: &Path, magento: &Path) -> io::Result<Option<PathBuf>> {
+    // Layout metadata can live in an excluded directory through a project symlink.
+    Ok(confined_target(project, &magento.join("composer.json"))?.filter(|path| path.is_file()))
+}
+
+fn source_target(
+    project: &Path,
+    magento: &Path,
+    path: &Path,
+    scope: &Scope,
+) -> io::Result<Option<PathBuf>> {
+    let Some(target) = confined_target(project, path)? else {
+        return Ok(None);
+    };
+    if scope.excludes(magento, path, &target) {
         return Ok(None);
     }
     let excluded = [
@@ -126,11 +135,11 @@ pub(crate) fn modules(
     project: &Path,
     magento: &Path,
     scope: &Scope,
+    manifest: Option<&Path>,
 ) -> Result<BTreeMap<String, Source>> {
-    let manifest = magento.join("composer.json");
-    let composer = match source_target(project, magento, &manifest, scope)? {
-        Some(target) if target.is_file() => {
-            let bytes = read_limited(&target, MAX_SOURCE_BYTES)?;
+    let composer = match manifest {
+        Some(target) => {
+            let bytes = read_limited(target, MAX_SOURCE_BYTES)?;
             serde_json::from_slice::<Value>(&bytes).ok()
         }
         _ => None,

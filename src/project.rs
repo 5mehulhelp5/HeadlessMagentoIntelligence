@@ -14,7 +14,7 @@ use crate::{
     index::{Index, acquire_lock},
 };
 
-const MAX_SETTINGS_BYTES: u64 = 65_536;
+const MAX_SETTINGS_BYTES: u64 = 8 * 1024 * 1024;
 const SETTINGS_VERSION: u32 = 1;
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -32,6 +32,8 @@ pub(crate) struct Settings {
     pub(crate) additional_excluded_paths: Vec<String>,
     #[serde(default)]
     pub(crate) exclusions_reset: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) managed_exclusion_paths: Vec<PathBuf>,
 }
 
 fn default_exclusion_setting() -> bool {
@@ -103,6 +105,7 @@ impl Project {
                     exclude_generated_files: default_exclusion_setting(),
                     additional_excluded_paths: Vec::new(),
                     exclusions_reset: false,
+                    managed_exclusion_paths: Vec::new(),
                 });
             }
             result => result?,
@@ -115,6 +118,11 @@ impl Project {
                 && settings.revision < i64::MAX as u64
                 && settings.cli_tool_candidates.len() <= 100
                 && settings.additional_excluded_paths.len() <= exclusions::MAX_PATHS
+                && settings.managed_exclusion_paths.len() <= exclusions::MAX_MANAGED_PATHS
+                && settings
+                    .managed_exclusion_paths
+                    .iter()
+                    .all(|path| path.starts_with(&self.path))
                 && settings
                     .magento_path
                     .as_ref()
@@ -124,18 +132,26 @@ impl Project {
         Ok(settings)
     }
 
+    pub(crate) fn index_database(&self, root: &Path) -> Result<PathBuf> {
+        let root_key = format!(
+            "{:x}",
+            Sha256::digest(root.to_str().context("Magento root must be UTF-8")?)
+        );
+        Ok(self
+            .state
+            .join("index-v1")
+            .join(&self.identity)
+            .join(format!("{root_key}.sqlite3")))
+    }
+
     pub(crate) fn index(&mut self, root: &Path, policy: Policy) -> Result<&mut Index> {
         if self.index.as_ref().is_none_or(|index| index.root() != root) {
             self.index = None;
-            let root_key = format!(
-                "{:x}",
-                Sha256::digest(root.to_str().context("Magento root must be UTF-8")?)
-            );
-            let directory = self.state.join("index-v1").join(&self.identity);
-            fs::create_dir_all(&directory)?;
+            let database = self.index_database(root)?;
+            let directory = database.parent().expect("index database has a parent");
+            fs::create_dir_all(directory)?;
             // Hold one checkout lock even when two sessions select different Magento roots.
             let lock = acquire_lock(&directory.join("checkout.lock"))?;
-            let database = directory.join(format!("{root_key}.sqlite3"));
             self.index = Some(Index::open_with_writer(&self.path, root, &database, lock)?);
         }
         let index = self.index.as_mut().expect("index opened above");
@@ -284,6 +300,11 @@ impl Project {
         if let Some(exclude) = args["excludeGeneratedFiles"].as_bool() {
             after.exclude_generated_files = exclude;
             after.exclusions_reset = false;
+        }
+        if after.magento_path != before.magento_path
+            || (!after.enabled || !after.exclude_generated_files || after.exclusions_reset)
+        {
+            after.managed_exclusion_paths.clear();
         }
         after.advance_revision()?;
         Ok(after)

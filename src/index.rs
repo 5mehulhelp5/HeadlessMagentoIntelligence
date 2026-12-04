@@ -2,21 +2,21 @@ use std::{
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
-use notify::{Event, EventKind, RecursiveMode, Watcher};
-use rusqlite::{Connection, OptionalExtension, params};
+use notify::{Event, EventKind, RecursiveMode, Watcher, event::ModifyKind};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::{
     discovery::{self, MAX_SOURCE_BYTES},
-    exclusions::Policy,
+    exclusions::{Policy, Scope},
 };
 
 const SCHEMA_VERSION: i64 = 1;
@@ -36,6 +36,28 @@ pub struct ModuleMatch {
     pub preferred: bool,
 }
 
+#[derive(Default)]
+struct WatchScope {
+    exclusions: Scope,
+    manifest: Option<PathBuf>,
+}
+
+impl WatchScope {
+    fn ignores(&self, magento: &Path, database_files: &[PathBuf], event: &Event) -> bool {
+        matches!(event.kind, EventKind::Access(_))
+            || (!event.paths.is_empty()
+                && event.paths.iter().all(|path| {
+                    database_files.contains(path)
+                        || (!matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)))
+                            && !self
+                                .manifest
+                                .as_ref()
+                                .is_some_and(|manifest| manifest.starts_with(path))
+                            && self.exclusions.ignores_event(magento, path))
+                }))
+    }
+}
+
 pub struct Index {
     project: PathBuf,
     magento: PathBuf,
@@ -43,6 +65,7 @@ pub struct Index {
     dirty: Arc<AtomicBool>,
     watcher: Option<notify::RecommendedWatcher>,
     watch_lost: Arc<AtomicBool>,
+    watch_scope: Arc<RwLock<Arc<WatchScope>>>,
     next_poll: Instant,
     policy: Policy,
     committed_policy: Option<Policy>,
@@ -88,21 +111,20 @@ impl Index {
         let changed = Arc::clone(&dirty);
         let watch_lost = Arc::new(AtomicBool::new(false));
         let lost = Arc::clone(&watch_lost);
+        let watch_scope = Arc::new(RwLock::new(Arc::new(WatchScope::default())));
+        let scope = Arc::clone(&watch_scope);
+        let watched_root = magento.clone();
         let handler = move |event: notify::Result<Event>| {
             match event {
-                Ok(event)
-                    if !event.need_rescan()
-                        && (matches!(event.kind, EventKind::Access(_))
-                            || (!event.paths.is_empty()
-                                && event
-                                    .paths
-                                    .iter()
-                                    .all(|path| database_files.contains(path)))) =>
-                {
-                    return;
+                Ok(event) if !event.need_rescan() => {
+                    if scope
+                        .read()
+                        .is_ok_and(|scope| scope.ignores(&watched_root, &database_files, &event))
+                    {
+                        return;
+                    }
                 }
-                Err(_) => lost.store(true, Ordering::Release),
-                _ => {}
+                Ok(_) | Err(_) => lost.store(true, Ordering::Release),
             }
             changed.store(true, Ordering::Release);
         };
@@ -162,6 +184,11 @@ impl Index {
                 params![scope.0, scope.1],
             )?;
         }
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS index_state (
+            id INTEGER PRIMARY KEY CHECK(id = 1), exclusion_policy TEXT NOT NULL
+        );",
+        )?;
         Ok(Self {
             project,
             magento,
@@ -169,6 +196,7 @@ impl Index {
             dirty,
             watcher,
             watch_lost,
+            watch_scope,
             next_poll: Instant::now(),
             policy: Policy::default(),
             committed_policy: None,
@@ -188,6 +216,21 @@ impl Index {
             || self.dirty.load(Ordering::Acquire)
             || ((self.watcher.is_none() || self.watch_lost.load(Ordering::Acquire))
                 && Instant::now() >= self.next_poll)
+    }
+
+    pub(crate) fn has_committed_policy(database: &Path, policy: &Policy) -> Result<bool> {
+        if !database.is_file() {
+            return Ok(false);
+        }
+        let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let stored = connection
+            .query_row(
+                "SELECT exclusion_policy FROM index_state WHERE id = 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(stored == Some(serde_json::to_string(policy)?))
     }
 
     /// Reconcile within the given time. This also handles a lost watcher event or a restart.
@@ -219,8 +262,18 @@ impl Index {
         if started.elapsed() >= timeout {
             return Ok(false);
         }
-        let scope = self.policy.scope(&self.project, &self.magento, &[]);
-        let inventory = discovery::modules(&self.project, &self.magento, &scope)?;
+        let scope = Arc::new(WatchScope {
+            exclusions: self.policy.scope(&self.project, &self.magento, &[]),
+            manifest: discovery::composer_manifest(&self.project, &self.magento)?,
+        });
+        // Use the same resolved policy for the watcher and this inventory.
+        *self.watch_scope.write().expect("watch scope lock") = Arc::clone(&scope);
+        let inventory = discovery::modules(
+            &self.project,
+            &self.magento,
+            &scope.exclusions,
+            scope.manifest.as_deref(),
+        )?;
         let tx = self.connection.transaction()?;
         let old_paths = {
             let mut statement = tx.prepare("SELECT path FROM source")?;
@@ -286,6 +339,12 @@ impl Index {
         if started.elapsed() >= timeout {
             return Ok(false);
         }
+        tx.execute(
+            "INSERT INTO index_state (id, exclusion_policy) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET exclusion_policy = excluded.exclusion_policy
+             WHERE index_state.exclusion_policy != excluded.exclusion_policy",
+            [serde_json::to_string(&self.policy)?],
+        )?;
         tx.commit()?;
         self.committed_policy = Some(self.policy.clone());
         Ok(true)
@@ -351,4 +410,37 @@ pub(crate) fn acquire_lock(path: &Path) -> Result<File> {
     file.try_lock()
         .with_context(|| format!("Magento state is busy: {}", path.display()))?;
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use notify::event::{DataChange, RenameMode};
+
+    use super::*;
+
+    #[test]
+    fn watcher_ignores_excluded_output_but_observes_layout_and_scope_changes() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let log_dir = root.join("var/log");
+        fs::create_dir_all(&log_dir).unwrap();
+        let manifest = log_dir.join("composer-layout.json");
+        let log = log_dir.join("system.log");
+        let source = root.join("app/code/Acme/Module/etc/module.xml");
+        let watcher = WatchScope {
+            exclusions: Policy::default().scope(&root, &root, &[]),
+            manifest: Some(manifest.clone()),
+        };
+        let update = |path| {
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(path)
+        };
+        assert!(watcher.ignores(&root, &[], &update(log.clone())));
+        for path in [manifest, log_dir, source.clone()] {
+            assert!(!watcher.ignores(&root, &[], &update(path)));
+        }
+        let rename = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path(log)
+            .add_path(source);
+        assert!(!watcher.ignores(&root, &[], &rename));
+    }
 }
