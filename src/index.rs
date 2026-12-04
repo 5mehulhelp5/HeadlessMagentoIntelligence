@@ -14,7 +14,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::discovery::{self, MAX_SOURCE_BYTES};
+use crate::{
+    discovery::{self, MAX_SOURCE_BYTES},
+    exclusions::Policy,
+};
 
 const SCHEMA_VERSION: i64 = 1;
 
@@ -41,6 +44,8 @@ pub struct Index {
     watcher: Option<notify::RecommendedWatcher>,
     watch_lost: Arc<AtomicBool>,
     next_poll: Instant,
+    policy: Policy,
+    committed_policy: Option<Policy>,
     _writer: File,
 }
 
@@ -165,8 +170,24 @@ impl Index {
             watcher,
             watch_lost,
             next_poll: Instant::now(),
+            policy: Policy::default(),
+            committed_policy: None,
             _writer: writer,
         })
+    }
+
+    pub(crate) fn set_exclusion_policy(&mut self, policy: Policy) {
+        if self.policy != policy {
+            self.policy = policy;
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn exclusion_refresh_pending(&self, policy: &Policy) -> bool {
+        self.committed_policy.as_ref() != Some(policy)
+            || self.dirty.load(Ordering::Acquire)
+            || ((self.watcher.is_none() || self.watch_lost.load(Ordering::Acquire))
+                && Instant::now() >= self.next_poll)
     }
 
     /// Reconcile within the given time. This also handles a lost watcher event or a restart.
@@ -198,7 +219,8 @@ impl Index {
         if started.elapsed() >= timeout {
             return Ok(false);
         }
-        let inventory = discovery::modules(&self.project, &self.magento)?;
+        let scope = self.policy.scope(&self.project, &self.magento, &[]);
+        let inventory = discovery::modules(&self.project, &self.magento, &scope)?;
         let tx = self.connection.transaction()?;
         let old_paths = {
             let mut statement = tx.prepare("SELECT path FROM source")?;
@@ -265,6 +287,7 @@ impl Index {
             return Ok(false);
         }
         tx.commit()?;
+        self.committed_policy = Some(self.policy.clone());
         Ok(true)
     }
 

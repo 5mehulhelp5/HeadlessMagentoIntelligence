@@ -242,8 +242,14 @@ fn stdio_replays_pinned_hce_module_contract() {
     let legacy_tools = samples["tools_list"]["reply"]["result"]["tools"]
         .as_array()
         .unwrap();
-    assert_eq!(advertised.len(), 9);
+    assert_eq!(advertised.len(), 11);
     for tool in advertised {
+        if matches!(
+            tool["name"].as_str(),
+            Some("get_magento_indexing_exclusions" | "configure_magento_indexing_exclusions")
+        ) {
+            continue;
+        }
         let legacy = legacy_tools
             .iter()
             .find(|legacy| legacy["name"] == tool["name"])
@@ -1688,14 +1694,13 @@ fn stdio_configures_nested_checkout_and_observes_saved_changes() {
         assert_eq!(fs::read(&settings).unwrap(), before);
     }
 
-    let unsupported = server.json(
+    let opt_out = server.json(
         "configure_magento_project",
-        json!({
-            "action":"configure","excludeGeneratedFiles":false
-        }),
+        json!({"action":"configure","excludeGeneratedFiles":false}),
     );
-    assert_eq!(unsupported["status"], "unsupported_capability");
-    assert_eq!(fs::read(&settings).unwrap(), before);
+    assert_eq!(opt_out["status"], "ok");
+    assert_eq!(opt_out["settings"]["excludeGeneratedFiles"], false);
+    assert_eq!(opt_out["indexingExclusionsSupported"], true);
     let active_root = server.json("get_magento_root_path", json!({}));
     assert_eq!(
         active_root["magentoPath"],
@@ -1745,7 +1750,7 @@ fn stdio_configures_nested_checkout_and_observes_saved_changes() {
     restarted.initialize();
     assert_eq!(
         restarted.json("configure_magento_project", json!({}))["settings"],
-        configured["settings"]
+        opt_out["settings"]
     );
     assert_eq!(restarted.module("Case_Recovered")["total"], 1);
     assert_eq!(restarted.module("Case_Renamed")["status"], "no_matches");
@@ -2883,5 +2888,291 @@ exec /bin/sleep 10
                 "{observation}: {findings:?}"
             );
         }
+    }
+}
+
+mod exclusions {
+    use super::*;
+
+    const STATUS: &str = "get_magento_indexing_exclusions";
+    const CONFIGURE: &str = "configure_magento_indexing_exclusions";
+
+    #[test]
+    fn status_and_preview_are_read_only_and_resolve_nested_paths() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path().join("nested/src");
+        fs::create_dir_all(root.join("var/cache")).unwrap();
+        fs::create_dir_all(root.join("app/code/Acme/.cache")).unwrap();
+        let mut server = Mcp::start(project.path(), state.path());
+        server.initialize();
+        let tools = server.request("tools/list", json!({}));
+        let list = tools["result"]["tools"].as_array().unwrap();
+        let status = list.iter().find(|schema| schema["name"] == STATUS).unwrap();
+        assert_eq!(status["annotations"]["readOnlyHint"], true);
+        let configure = list
+            .iter()
+            .find(|schema| schema["name"] == CONFIGURE)
+            .unwrap();
+        assert_eq!(
+            configure["inputSchema"]["properties"]["additionalPaths"],
+            json!({"type":"array","items":{"type":"string"}})
+        );
+        assert!(server.call(STATUS, json!({})).contains("not configured"));
+        assert!(
+            server
+                .call(CONFIGURE, json!({"action":"preview"}))
+                .contains("not configured or is invalid")
+        );
+        assert_eq!(fs::read_dir(state.path()).unwrap().count(), 0);
+
+        let configured = server.json(
+            "configure_magento_project",
+            json!({"action":"configure","magentoPath":"nested/src","enabled":true}),
+        );
+        assert_eq!(configured["status"], "ok");
+        let file = PathBuf::from(configured["settingsFile"].as_str().unwrap());
+        let before = fs::read(&file).unwrap();
+        let status = server.call(STATUS, json!({}));
+        assert!(
+            status.contains("Magento Indexing Exclusions Status"),
+            "{status}"
+        );
+        assert!(status.contains("Magento integration enabled: yes"));
+        assert!(status.contains("Exclusion setting enabled: yes"));
+        assert!(status.contains(&format!(
+            "Configured Magento path: {}",
+            root.canonicalize().unwrap().display()
+        )));
+        assert!(
+            status.contains("var/cache — Magento application cache [exists]"),
+            "{status}"
+        );
+        assert!(
+            status.contains(
+                "generated/metadata — Compiled dependency injection metadata [absent (monitored)]"
+            ),
+            "{status}"
+        );
+        assert!(
+            status.contains("app/code/Acme/.cache — Local tool cache [exists]"),
+            "{status}"
+        );
+        assert!(status.contains("Pending index refresh:"));
+        let args = json!({"action":"status","additionalPaths":["./.runtime/","nested","nested/src/app","nested/src/app/code/Acme","../escape"]});
+        let preview = server.call(CONFIGURE, args);
+        assert!(
+            preview.starts_with("Magento Indexing Exclusions Preview (no changes applied)"),
+            "{preview}"
+        );
+        assert!(
+            preview.contains(
+                ".runtime — User-configured project output directory [absent (monitored)]"
+            ),
+            "{preview}"
+        );
+        assert!(
+            preview.contains("Cannot exclude parent of Magento root"),
+            "{preview}"
+        );
+        assert!(
+            preview.contains("Cannot exclude parent of protected directory"),
+            "{preview}"
+        );
+        assert!(
+            preview.contains("Matches protected source directory"),
+            "{preview}"
+        );
+        assert!(preview.contains("../escape"), "{preview}");
+        assert!(preview.contains("URLs to add: 1"), "{preview}");
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert!(!state.path().join("index-v1").exists());
+
+        fs::rename(&root, project.path().join("moved")).unwrap();
+        assert!(
+            server
+                .call(STATUS, json!({}))
+                .contains("installation path is invalid")
+        );
+        let disabled = server.call(CONFIGURE, json!({"action":"update","enabled":false}));
+        assert!(disabled.contains("Result: success"), "{disabled}");
+        assert!(!state.path().join("index-v1").exists());
+    }
+
+    #[test]
+    fn applying_and_resetting_exclusions_changes_committed_module_facts() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        write_file(
+            project.path(),
+            "src/composer.json",
+            r#"{"config":{"vendor-dir":"components"}}"#,
+        );
+        write_module(project.path(), "src/components/acme/hidden", "Acme_Hidden");
+        write_module(
+            project.path(),
+            "src/components/acme/visible",
+            "Acme_Visible",
+        );
+        let mut server = Mcp::start(project.path(), state.path());
+        server.initialize();
+        assert_eq!(server.configure()["status"], "ok");
+        assert_eq!(server.module("Acme_")["total"], 2);
+        let params = json!({"action":"apply","additionalPaths":["src/components/acme/hidden","src/components/acme/hidden/"]});
+        let apply = server.call(CONFIGURE, params.clone());
+        assert!(apply.contains("Result: success"), "{apply}");
+        assert!(apply.contains("Added exclusions (1):"), "{apply}");
+        assert!(
+            apply.contains("+ ") && apply.contains("/src/components/acme/hidden"),
+            "{apply}"
+        );
+        assert!(apply.contains("Pending index refresh: no"), "{apply}");
+        assert_eq!(server.module("Acme_Hidden")["status"], "no_matches");
+        assert_eq!(server.module("Acme_Visible")["total"], 1);
+        let status = server.call(STATUS, json!({}));
+        assert!(
+            status.contains("Additional project-relative paths: src/components/acme/hidden"),
+            "{status}"
+        );
+        let before =
+            server.json("configure_magento_project", json!({}))["settings"]["revision"].clone();
+        let repeat = server.call(CONFIGURE, params);
+        assert!(repeat.contains("Added exclusions (0):"), "{repeat}");
+        assert_eq!(
+            server.json("configure_magento_project", json!({}))["settings"]["revision"],
+            before
+        );
+        drop(server);
+
+        let mut reopened = Mcp::start(project.path(), state.path());
+        reopened.initialize();
+        assert_eq!(reopened.module("Acme_Hidden")["status"], "no_matches");
+        let preview = reopened.call(CONFIGURE, json!({"action":"preview","additionalPaths":[]}));
+        assert!(preview.contains("URLs to remove: 1"), "{preview}");
+        assert_eq!(reopened.module("Acme_Hidden")["status"], "no_matches");
+        let updated = reopened.call(CONFIGURE, json!({"action":"update","additionalPaths":[]}));
+        assert!(updated.contains("Removed exclusions (1):"), "{updated}");
+        assert_eq!(reopened.module("Acme_Hidden")["total"], 1);
+        let reset = reopened.call(CONFIGURE, json!({"action":"reset"}));
+        assert!(reset.contains("Removed managed exclusions: 9"), "{reset}");
+        assert!(
+            reopened
+                .call(STATUS, json!({}))
+                .contains("Effective Excluded Paths (0):")
+        );
+        assert_eq!(reopened.module("Acme_")["total"], 2);
+    }
+
+    #[test]
+    fn project_opt_out_restores_cache_modules_and_opt_in_excludes_them_again() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        write_file(
+            project.path(),
+            "src/composer.json",
+            r#"{"config":{"vendor-dir":"components"}}"#,
+        );
+        write_module(
+            project.path(),
+            "src/components/.cache/module",
+            "Acme_Cached",
+        );
+        write_module(
+            project.path(),
+            "src/components/cache/module",
+            "Acme_Ordinary",
+        );
+        let mut server = Mcp::start(project.path(), state.path());
+        server.initialize();
+        assert_eq!(server.configure()["status"], "ok");
+        assert_eq!(server.module("Acme_Cached")["status"], "no_matches");
+        assert_eq!(server.module("Acme_Ordinary")["total"], 1);
+
+        let configure = |server: &mut Mcp, enabled| {
+            server.json(
+                "configure_magento_project",
+                json!({"action":"configure","excludeGeneratedFiles":enabled}),
+            )
+        };
+        assert_eq!(configure(&mut server, false)["status"], "ok");
+        assert!(
+            server
+                .call(STATUS, json!({}))
+                .contains("Exclusion setting enabled: no (opt-out)")
+        );
+        assert_eq!(server.module("Acme_Cached")["total"], 1);
+
+        assert_eq!(configure(&mut server, true)["status"], "ok");
+        assert_eq!(server.module("Acme_Cached")["status"], "no_matches");
+        assert_eq!(server.module("Acme_Ordinary")["total"], 1);
+    }
+
+    #[test]
+    fn pending_scope_refresh_is_reconciled_by_the_active_index_writer() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        write_file(
+            project.path(),
+            "src/composer.json",
+            r#"{"config":{"vendor-dir":"components"}}"#,
+        );
+        write_module(project.path(), "src/components/acme/hidden", "Acme_Hidden");
+        let mut writer = Mcp::start(project.path(), state.path());
+        writer.initialize();
+        assert_eq!(writer.configure()["status"], "ok");
+        assert_eq!(writer.module("Acme_Hidden")["total"], 1);
+
+        let mut editor = Mcp::start(project.path(), state.path());
+        editor.initialize();
+        let update = editor.call(
+            CONFIGURE,
+            json!({"action":"update","additionalPaths":["src/components/acme/hidden"]}),
+        );
+        assert!(update.contains("Result: success"), "{update}");
+        assert!(update.contains("Pending index refresh: yes"), "{update}");
+        assert!(
+            writer
+                .call(STATUS, json!({}))
+                .contains("Pending index refresh: yes")
+        );
+        assert_eq!(writer.module("Acme_Hidden")["status"], "no_matches");
+        assert!(
+            writer
+                .call(STATUS, json!({}))
+                .contains("Pending index refresh: no")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclusions_validate_symlink_targets_and_the_existing_ancestor_of_absent_paths() {
+        use std::os::unix::fs::symlink;
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        write_module(project.path(), "src/app/code/Acme/Module", "Acme_Module");
+        symlink(outside.path(), project.path().join("escape")).unwrap();
+        symlink(
+            project.path().join("src/app/code"),
+            project.path().join("linked-code"),
+        )
+        .unwrap();
+        let mut server = Mcp::start(project.path(), state.path());
+        server.initialize();
+        assert_eq!(server.configure()["status"], "ok");
+        let preview = server.call(
+            CONFIGURE,
+            json!({"action":"preview","additionalPaths":["escape/missing","linked-code"]}),
+        );
+        assert!(
+            preview.contains("Symlink target is outside project scope"),
+            "{preview}"
+        );
+        assert!(
+            preview.contains("Symlink points to protected source directory: app/code"),
+            "{preview}"
+        );
+        assert!(preview.contains("URLs to add: 0"), "{preview}");
+        assert_eq!(server.module("Acme_Module")["total"], 1);
     }
 }

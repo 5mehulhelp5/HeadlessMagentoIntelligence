@@ -13,7 +13,7 @@ I started this project for my own Magento work. It's a work in progress, and if 
 
 ## Rust preview
 
-The Rust preview serves `magento_inspect/module`, `magento_diagnostics`, `configure_magento_project`, `get_magento_root_path`, `describe_magento_cli_environment`, `magento_intelligence`, `magento_magerun`, `magento_maintenance`, and `magento_skills` over MCP stdio. Module lookup uses an SQLite index.
+The Rust preview serves `magento_inspect/module`, `magento_diagnostics`, `configure_magento_project`, `get_magento_root_path`, `get_magento_indexing_exclusions`, `configure_magento_indexing_exclusions`, `describe_magento_cli_environment`, `magento_intelligence`, `magento_magerun`, `magento_maintenance`, and `magento_skills` over MCP stdio. Module lookup uses an SQLite index.
 
 Build with Rust 1.89 or newer.
 
@@ -37,6 +37,8 @@ After configuring Magento, call `describe_magento_cli_environment` to see local 
 Call `magento_magerun` with `{"mode":"status"}` to see the selected runtime and any cached metadata. Use `commands` to search the installed catalogue and `command_help` for one command or alias. Metadata probes reuse the CLI environment's working directories and require DDEV to report a running project before executing there. The cache lasts five minutes. Pass `"refresh":true` to discard it. Use `mcp_config` to generate native MCP settings with command filters for installations that support them.
 
 Call `magento_maintenance` in the default `check` mode with paths relative to Magento, including deletions, to get file evidence for Composer, Cloud patches, database setup, and caches. Use `verify` to run bounded diagnostics in the selected runtime, and pass `devMode: "no-dev"` to compare a production Composer installation. Corrective commands are returned as suggestions.
+
+Call `get_magento_indexing_exclusions` to see effective exclusions and pending index refresh. Use `configure_magento_indexing_exclusions` with `{"action":"preview","additionalPaths":[".runtime"]}` to inspect proposed changes. Apply or update saves the policy and reconciles the index. Reset clears managed exclusions until you apply a policy again. The index enforces its source roots independently of these settings.
 
 ## Regression tests
 

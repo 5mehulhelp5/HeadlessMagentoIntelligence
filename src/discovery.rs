@@ -10,6 +10,8 @@ use anyhow::{Context, Result, ensure};
 use roxmltree::{Document, ParsingOptions};
 use serde_json::Value;
 
+use crate::exclusions::Scope;
+
 pub(crate) const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -53,7 +55,12 @@ pub(crate) fn resolve_root(project: &Path, path: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-fn source_target(project: &Path, magento: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
+fn source_target(
+    project: &Path,
+    magento: &Path,
+    path: &Path,
+    scope: &Scope,
+) -> io::Result<Option<PathBuf>> {
     let target = match path.canonicalize() {
         Ok(target) => target,
         Err(error)
@@ -64,7 +71,10 @@ fn source_target(project: &Path, magento: &Path, path: &Path) -> io::Result<Opti
         }
         Err(error) => return Err(error),
     };
-    if !target.starts_with(project) || !path.starts_with(project) {
+    if !target.starts_with(project)
+        || !path.starts_with(project)
+        || scope.excludes(magento, path, &target)
+    {
         return Ok(None);
     }
     let excluded = [
@@ -81,9 +91,14 @@ fn source_target(project: &Path, magento: &Path, path: &Path) -> io::Result<Opti
     .then_some(target))
 }
 
-fn packages(project: &Path, magento: &Path, root: &Path) -> Result<Vec<PathBuf>> {
-    fn directories(project: &Path, magento: &Path, path: &Path) -> io::Result<Vec<PathBuf>> {
-        let Some(target) = source_target(project, magento, path)? else {
+fn packages(project: &Path, magento: &Path, root: &Path, scope: &Scope) -> Result<Vec<PathBuf>> {
+    fn directories(
+        project: &Path,
+        magento: &Path,
+        path: &Path,
+        scope: &Scope,
+    ) -> io::Result<Vec<PathBuf>> {
+        let Some(target) = source_target(project, magento, path, scope)? else {
             return Ok(Vec::new());
         };
         if !target.is_dir() {
@@ -92,7 +107,8 @@ fn packages(project: &Path, magento: &Path, root: &Path) -> Result<Vec<PathBuf>>
         let mut paths = Vec::new();
         for entry in fs::read_dir(target)? {
             let child = path.join(entry?.file_name());
-            if source_target(project, magento, &child)?.is_some_and(|target| target.is_dir()) {
+            if source_target(project, magento, &child, scope)?.is_some_and(|target| target.is_dir())
+            {
                 paths.push(child);
             }
         }
@@ -100,15 +116,19 @@ fn packages(project: &Path, magento: &Path, root: &Path) -> Result<Vec<PathBuf>>
     }
 
     let mut modules = Vec::new();
-    for vendor in directories(project, magento, root)? {
-        modules.extend(directories(project, magento, &vendor)?);
+    for vendor in directories(project, magento, root, scope)? {
+        modules.extend(directories(project, magento, &vendor, scope)?);
     }
     Ok(modules)
 }
 
-pub(crate) fn modules(project: &Path, magento: &Path) -> Result<BTreeMap<String, Source>> {
+pub(crate) fn modules(
+    project: &Path,
+    magento: &Path,
+    scope: &Scope,
+) -> Result<BTreeMap<String, Source>> {
     let manifest = magento.join("composer.json");
-    let composer = match source_target(project, magento, &manifest)? {
+    let composer = match source_target(project, magento, &manifest, scope)? {
         Some(target) if target.is_file() => {
             let bytes = read_limited(&target, MAX_SOURCE_BYTES)?;
             serde_json::from_slice::<Value>(&bytes).ok()
@@ -134,24 +154,24 @@ pub(crate) fn modules(project: &Path, magento: &Path) -> Result<BTreeMap<String,
     );
 
     let mut roots = BTreeMap::from([(magento.to_owned(), magento == project)]);
-    for root in packages(project, magento, &magento.join(vendor))? {
+    for root in packages(project, magento, &magento.join(vendor), scope)? {
         roots.insert(root, false);
     }
-    for root in packages(project, magento, &magento.join("app/code"))? {
+    for root in packages(project, magento, &magento.join("app/code"), scope)? {
         roots.insert(root, true);
     }
     let mut files = BTreeMap::new();
     for (root, editable) in roots {
         let etc = root.join("etc");
         let file = etc.join("module.xml");
-        let Some(target) = source_target(project, magento, &file)? else {
+        let Some(target) = source_target(project, magento, &file, scope)? else {
             continue;
         };
         if !target.is_file() {
             continue;
         }
         let view = root.join("view");
-        let view = source_target(project, magento, &view)?
+        let view = source_target(project, magento, &view, scope)?
             .filter(|path| path.is_dir())
             .map(|_| relative(project, &view))
             .transpose()?;

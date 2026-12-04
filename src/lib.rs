@@ -1,6 +1,7 @@
 mod cli_environment;
 mod diagnostics;
 mod discovery;
+mod exclusions;
 mod index;
 mod inspect;
 mod magerun;
