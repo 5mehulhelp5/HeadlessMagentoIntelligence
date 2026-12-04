@@ -11,7 +11,9 @@ use std::{
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
-use crate::{cli_environment, diagnostics, inspect, magerun, project::Project, skills};
+use crate::{
+    cli_environment, diagnostics, inspect, magerun, maintenance, project::Project, skills,
+};
 
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -27,10 +29,11 @@ enum Tool {
     Inspect,
     Intelligence,
     Magerun,
+    Maintenance,
     Skills,
 }
 
-const TOOLS: [Tool; 8] = [
+const TOOLS: [Tool; 9] = [
     Tool::Configure,
     Tool::DescribeCliEnvironment,
     Tool::Root,
@@ -38,6 +41,7 @@ const TOOLS: [Tool; 8] = [
     Tool::Inspect,
     Tool::Intelligence,
     Tool::Magerun,
+    Tool::Maintenance,
     Tool::Skills,
 ];
 
@@ -51,6 +55,7 @@ impl Tool {
             Self::Inspect => "magento_inspect",
             Self::Intelligence => "magento_intelligence",
             Self::Magerun => "magento_magerun",
+            Self::Maintenance => "magento_maintenance",
             Self::Skills => "magento_skills",
         }
     }
@@ -98,6 +103,13 @@ impl Tool {
                     "include":{"type":"string"}, "exclude":{"type":"string"}}),
                 &[],
             ),
+            Self::Maintenance => (
+                maintenance::DESCRIPTION,
+                json!({"mode":{"type":"string"}, "checkIds":{"type":"array","items":{"type":"string"}},
+                    "changedFiles":{"type":"array","items":{"type":"string"}}, "newlyEnabledModules":{"type":"array","items":{"type":"string"}},
+                    "devMode":{"type":"string"}}),
+                &[],
+            ),
             Self::Skills => (
                 "Manage bundled Magento skills with help, read-only status, or explicit install. Select skills and a project, agents, Codex, or Claude target. Customized copies are preserved by default.",
                 json!({"mode":{"type":"string"}, "skills":{"type":"array","items":{"type":"string"}},
@@ -113,7 +125,7 @@ impl Tool {
             "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}});
         if matches!(
             self,
-            Self::Diagnostics | Self::DescribeCliEnvironment | Self::Magerun
+            Self::Diagnostics | Self::DescribeCliEnvironment | Self::Magerun | Self::Maintenance
         ) {
             schema["annotations"] = json!({"readOnlyHint":true});
         }
@@ -130,6 +142,10 @@ impl Tool {
             Self::Inspect => inspect::inspect(project, args),
             Self::Skills => skills::execute(&project.path, args),
             Self::Magerun => server.magerun.execute(project, args, cancelled).to_string(),
+            Self::Maintenance => server
+                .maintenance
+                .execute(project, args, cancelled)
+                .to_string(),
             Self::Intelligence => {
                 let name = args["tool"].as_str().unwrap_or_default();
                 if let Some(tool) = TOOLS.into_iter().find(|tool| tool.name() == name) {
@@ -165,6 +181,7 @@ struct Server {
     project: Project,
     initialized: bool,
     magerun: magerun::Service,
+    maintenance: maintenance::Service,
 }
 
 impl Server {
@@ -252,7 +269,7 @@ impl Server {
             match properties[*field]["type"].as_str() {
                 Some("boolean") => !value.is_boolean(),
                 Some("array") => value.as_array().is_none_or(|items| {
-                    matches!(tool, Tool::Skills | Tool::Diagnostics)
+                    matches!(tool, Tool::Skills | Tool::Diagnostics | Tool::Maintenance)
                         && items.iter().any(|item| !item.is_string())
                 }),
                 Some("integer") => !value.is_i64() && !value.is_u64(),
@@ -303,6 +320,7 @@ pub fn serve(
         project,
         initialized: false,
         magerun: magerun::Service::default(),
+        maintenance: maintenance::Service::default(),
     };
     let (sender, receiver) = mpsc::sync_channel(MAX_QUEUED_MESSAGES);
     let queued = Arc::new(AtomicUsize::new(0));

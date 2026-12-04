@@ -242,7 +242,7 @@ fn stdio_replays_pinned_hce_module_contract() {
     let legacy_tools = samples["tools_list"]["reply"]["result"]["tools"]
         .as_array()
         .unwrap();
-    assert_eq!(advertised.len(), 8);
+    assert_eq!(advertised.len(), 9);
     for tool in advertised {
         let legacy = legacy_tools
             .iter()
@@ -2315,5 +2315,486 @@ esac
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::ESRCH)
         );
+    }
+}
+
+#[cfg(unix)]
+mod maintenance {
+    use super::*;
+
+    const TOOL: &str = "magento_maintenance";
+
+    fn setup(project: &TempDir, state: &TempDir, path: Option<&Path>) -> Mcp {
+        fs::create_dir_all(project.path().join("src")).unwrap();
+        let mut server =
+            Mcp::start_with_path(project.path(), state.path(), path.map(Path::as_os_str));
+        server.initialize();
+        assert_eq!(server.configure()["status"], "ok");
+        server
+    }
+
+    #[test]
+    fn replays_the_maintenance_contract_with_the_selected_container() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let mut server = setup(&project, &state, None);
+        write_file(project.path(), "compose.yaml", "services: {}\n");
+        write_executable(
+            project.path(),
+            "bin/magento",
+            "#!/bin/sh\nbin/cli bin/magento \"$@\"\n",
+        );
+        write_executable(
+            project.path(),
+            "bin/clinotty",
+            include_str!("fixtures/maintenance/launcher.py"),
+        );
+        write_file(
+            project.path(),
+            "src/composer.lock",
+            r#"{"packages":[],"packages-dev":[]}"#,
+        );
+        let cases: Vec<Value> =
+            serde_json::from_str(include_str!("fixtures/maintenance/cases.json")).unwrap();
+        for case in cases {
+            if let Some(files) = case["files"].as_object() {
+                for (file, contents) in files {
+                    write_file(
+                        &project.path().join("src"),
+                        file,
+                        contents.as_str().unwrap(),
+                    );
+                }
+            }
+            write_file(
+                project.path(),
+                "observation.json",
+                case["observation"].to_string(),
+            );
+            let log = write_file(project.path(), "probe-log", "");
+            let reply = server.json(TOOL, case["args"].clone());
+            let name = &case["name"];
+            assert_eq!(reply["status"], "ok", "{name}: {reply}");
+            assert!(
+                reply["environment"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("project_wrapper @")
+            );
+            let mut actual = reply["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>();
+            for expected in case["expected"].as_array().unwrap() {
+                let position = actual
+                    .iter()
+                    .position(|finding| {
+                        expected
+                            .as_object()
+                            .unwrap()
+                            .iter()
+                            .filter(|(key, _)| *key != "argvTail")
+                            .all(|(key, value)| &finding[key] == value)
+                    })
+                    .unwrap_or_else(|| panic!("{name}: expected {expected} in {reply}"));
+                let finding = actual.remove(position);
+                for key in [
+                    "checkId",
+                    "environment",
+                    "complete",
+                    "evidence",
+                    "nextAction",
+                    "item",
+                ] {
+                    assert!(finding.get(key).is_some(), "{name}: {finding}");
+                }
+                if let Some(tail) = expected["argvTail"].as_array() {
+                    let argv = finding["suggestedCommand"]["argv"].as_array().unwrap();
+                    assert!(argv.ends_with(tail), "{name}: {argv:?}");
+                }
+                if matches!(finding["status"].as_str(), Some("unknown" | "clear")) {
+                    assert!(
+                        finding.get("suggestedCommand").is_none(),
+                        "{name}: {finding}"
+                    );
+                }
+            }
+            assert!(actual.is_empty(), "{name}: {actual:?}");
+            let probes = fs::read_to_string(log).unwrap();
+            assert!(
+                !probes.contains("\"install\"")
+                    && !probes.contains("\"apply\"")
+                    && !probes.contains("\"setup:upgrade\"")
+                    && !probes.contains("\"cache:clean\"")
+            );
+            if case["args"]["mode"] == "check" {
+                assert!(probes.is_empty(), "{name}: {probes}");
+            }
+        }
+        assert!(!state.path().join("index-v1").exists());
+    }
+
+    #[test]
+    fn default_check_accepts_deletions_and_never_uses_an_unrecognized_wrapper() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let mut server = setup(&project, &state, Some(state.path()));
+        write_executable(
+            project.path(),
+            "src/bin/magento",
+            "#!/bin/sh\nprintf unexpected > unexpected\n",
+        );
+        let read = server.json(
+            TOOL,
+            json!({"changedFiles":["app/code/Acme/News/view/frontend/layout/deleted.xml"]}),
+        );
+        assert_eq!(read["scope"], "file_evidence");
+        assert_eq!(read["mode"], "check");
+        let rows = read["findings"].as_array().unwrap();
+        for cache in ["layout", "full_page"] {
+            assert!(
+                rows.iter()
+                    .any(|row| row["item"] == cache && row["reasonId"] == "source_cache_type")
+            );
+        }
+        let verify = server.json(TOOL, json!({"mode":"verify","checkIds":["cache_clean"]}));
+        assert_eq!(verify["findings"][0]["reasonId"], "runtime_unavailable");
+        assert!(!project.path().join("src/unexpected").exists());
+        for args in [
+            json!({"changedFiles":["../composer.json"]}),
+            json!({"changedFiles":["C:/src/composer.lock"]}),
+            json!({"newlyEnabledModules":["../invalid"]}),
+            json!({"devMode":"off"}),
+            json!({"checkIds":["cache:clean"]}),
+        ] {
+            assert_eq!(server.json(TOOL, args)["status"], "invalid_request");
+        }
+    }
+
+    #[test]
+    fn ddev_verification_uses_the_shared_working_directory_and_requires_running_state() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let path = TempDir::new().unwrap();
+        write_file(
+            project.path(),
+            ".ddev/config.yaml",
+            "name: shop\nworking_dir: {web: /var/www/store}\n",
+        );
+        write_file(project.path(), "ddev-state", "stopped\n");
+        write_executable(
+            path.path(),
+            "ddev",
+            r#"#!/bin/sh
+case "$1" in
+  describe)
+    printf '%s\n' "$*" >> describe-log
+    read -r status < ddev-state
+    printf '{"raw":{"status":"%s"}}\n' "$status"
+    ;;
+  exec)
+    printf '%s\n' "$*" >> metadata-log
+    [ "$8" = setup:db:status ] || exit 99
+    printf 'All modules are up to date.\n'
+    ;;
+  *) exit 99 ;;
+esac
+"#,
+        );
+        let mut server = setup(&project, &state, Some(path.path()));
+        let read = server.json(TOOL, json!({"checkIds":["setup_upgrade"]}));
+        assert_eq!(read["findings"][0]["reasonId"], "no_file_signal");
+        assert!(!project.path().join("describe-log").exists());
+        let args = json!({"mode":"verify","checkIds":["setup_upgrade"]});
+        let stopped = server.json(TOOL, args.clone());
+        assert_eq!(
+            stopped["findings"][0]["reasonId"],
+            "environment_not_running"
+        );
+        assert!(!project.path().join("src/metadata-log").exists());
+        write_file(project.path(), "ddev-state", "running\n");
+        let ready = server.json(TOOL, args);
+        assert_eq!(
+            ready["findings"][0]["reasonId"], "validators_current",
+            "{ready}"
+        );
+        assert_eq!(
+            fs::read_to_string(project.path().join("describe-log")).unwrap(),
+            "describe --skip-hooks --json-output shop\ndescribe --skip-hooks --json-output shop\n"
+        );
+        assert_eq!(
+            fs::read_to_string(project.path().join("src/metadata-log")).unwrap(),
+            "exec --raw --service=web --project=shop --dir=/var/www/store -- bin/magento setup:db:status --no-ansi --no-interaction\n"
+        );
+    }
+
+    #[test]
+    fn local_verification_reports_incomplete_output_and_never_falls_back_from_compose() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let path = TempDir::new().unwrap();
+        write_file(project.path(), "src/bin/magento", "<?php");
+        write_file(project.path(), "src/composer.lock", "{}");
+        write_executable(
+            path.path(),
+            "composer",
+            "#!/bin/sh\ncase \"$5\" in\n  validate) exit 0 ;;\n  config) printf 'relative path\\n' ;;\nesac\n",
+        );
+        write_executable(
+            path.path(),
+            "php",
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> local-probes
+case "$2" in
+  setup:db:status)
+    printf 'Data patches are not up to date\nAcme_Test schema: 3.2 -> 2.1\n'
+    exit 2
+    ;;
+  *) printf 'invalid JSON\n' ;;
+esac
+"#,
+        );
+        let mut server = setup(&project, &state, Some(path.path()));
+        let setup_args = json!({"mode":"verify","checkIds":["setup_upgrade"]});
+        let local = server.json(TOOL, setup_args.clone());
+        assert_eq!(
+            local["findings"][0]["reasonId"], "pending_data_patch",
+            "{local}"
+        );
+        assert_eq!(local["findings"][0]["status"], "advisory");
+        assert!(local["findings"][0].get("suggestedCommand").is_none());
+        assert_eq!(local["findings"][1]["reasonId"], "database_ahead");
+        let malformed = server.json(TOOL, json!({"mode":"verify","checkIds":["cache_clean"]}));
+        assert_eq!(malformed["findings"][0]["reasonId"], "invalid_probe_output");
+        let composer = server.json(
+            TOOL,
+            json!({"mode":"verify","checkIds":["composer_install"]}),
+        );
+        assert_eq!(composer["findings"][0]["reasonId"], "composer_path_unknown");
+        let log = project.path().join("src/local-probes");
+        let prior = fs::read_to_string(&log).unwrap();
+        write_file(project.path(), "compose.yaml", "services: {}\n");
+        assert_eq!(
+            server.json(TOOL, setup_args)["findings"][0]["reasonId"],
+            "runtime_unavailable"
+        );
+        assert_eq!(fs::read_to_string(log).unwrap(), prior);
+    }
+
+    #[test]
+    fn cancelling_maintenance_verification_reaps_the_selected_launcher() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let mut server = setup(&project, &state, None);
+        write_executable(
+            project.path(),
+            "bin/magento",
+            "#!/bin/sh\nbin/cli bin/magento \"$@\"\n",
+        );
+        write_file(project.path(), "compose.yaml", "services: {}\n");
+        write_executable(
+            project.path(),
+            "bin/clinotty",
+            r#"#!/bin/sh
+printf '%s\n' "$$" > maintenance-started
+exec /bin/sleep 10
+"#,
+        );
+        server.send(
+            &json!({"jsonrpc":"2.0","id":"verify","method":"tools/call","params":{"name":TOOL,
+            "arguments":{"mode":"verify","checkIds":["setup_upgrade"]}}})
+            .to_string(),
+        );
+        let marker = project.path().join("maintenance-started");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let pid = loop {
+            if let Some(pid) = fs::read_to_string(&marker)
+                .ok()
+                .and_then(|text| text.trim().parse::<libc::pid_t>().ok())
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "probe never started");
+            thread::sleep(Duration::from_millis(10));
+        };
+        server.send(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"verify"}}"#);
+        let reply = server.receive();
+        assert_eq!(reply["id"], "verify");
+        assert_eq!(
+            serde_json::from_str::<Value>(text(&reply)).unwrap()["status"],
+            "cancelled"
+        );
+        // A signal of zero only checks whether the launcher still exists.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        assert_eq!(server.request("ping", json!({}))["result"], json!({}));
+    }
+
+    #[test]
+    fn file_evidence_distinguishes_legacy_setup_cache_types_and_missing_lock() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let mut unconfigured = Mcp::start(project.path(), state.path());
+        unconfigured.initialize();
+        assert_eq!(
+            unconfigured.json(TOOL, json!({}))["status"],
+            "invalid_configuration"
+        );
+        drop(unconfigured);
+        let mut server = setup(&project, &state, Some(state.path()));
+        let root = project.path().join("src");
+        let modern = "app/code/Acme/Modern/etc/module.xml";
+        let legacy = "vendor/acme/legacy/etc/module.xml";
+        write_file(
+            &root,
+            modern,
+            "<config><module name=\"Acme_Modern\"/></config>",
+        );
+        write_file(
+            &root,
+            legacy,
+            "<config><module name=\"Acme_Legacy\" setup_version=\"1.0\"/></config>",
+        );
+        write_file(
+            &root,
+            "app/etc/config.php",
+            r#"<?php return ["modules" => ["Acme_Modern" => getenv('FLAG')]];"#,
+        );
+        let changed = json!([
+            modern,
+            legacy,
+            "app/etc/config.php",
+            "composer.json",
+            "m2-hotfixes/support.patch",
+            "app/code/Acme/Modern/etc/config.xml",
+            "app/i18n/acme/de_DE/de_DE.csv"
+        ]);
+        let report = server.json(TOOL, json!({"changedFiles":changed}));
+        let findings = report["findings"].as_array().unwrap();
+        for (reason, item) in [
+            ("lock_missing", "composer.lock"),
+            ("maintenance_source_changed", "m2-hotfixes/support.patch"),
+            ("setup_source_changed", "acme/legacy"),
+            ("module_list_changed", "app/etc/config.php"),
+            ("source_cache_type", "config"),
+            ("source_cache_type", "translate"),
+        ] {
+            assert!(
+                findings
+                    .iter()
+                    .any(|row| row["reasonId"] == reason && row["item"] == item),
+                "{report}"
+            );
+        }
+        assert_eq!(findings.len(), 6);
+        assert_eq!(
+            server.json(
+                TOOL,
+                json!({"mode":"verify","checkIds":["composer_install"]})
+            )["findings"][0]["reasonId"],
+            "lock_missing"
+        );
+        write_file(&root, "composer.lock", "{}");
+        assert_eq!(
+            server.json(
+                TOOL,
+                json!({"changedFiles":["composer.lock"],"checkIds":["composer_install"]})
+            )["findings"][0]["reasonId"],
+            "maintenance_source_changed"
+        );
+        write_file(&root, modern, [0xff]);
+        assert_eq!(
+            server.json(
+                TOOL,
+                json!({"changedFiles":[modern],"checkIds":["setup_upgrade"]})
+            )["findings"][0]["reasonId"],
+            "file_unreadable"
+        );
+        let deleted = (0..256)
+            .map(|id| format!("app/code/Acme/Modern/view/base/layout/page_{id}.xml"))
+            .collect::<Vec<_>>();
+        let bounded = server.json(
+            TOOL,
+            json!({"checkIds":["cache_clean"],"changedFiles":deleted}),
+        );
+        assert_eq!(bounded["complete"], false);
+        assert_eq!(bounded["findings"].as_array().unwrap().len(), 501);
+        assert_eq!(bounded["findings"][500]["reasonId"], "findings_truncated");
+    }
+
+    #[test]
+    fn unknown_package_patch_and_cache_observations_do_not_emit_corrective_commands() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let mut server = setup(&project, &state, None);
+        write_file(project.path(), "compose.yaml", "services: {}\n");
+        write_executable(
+            project.path(),
+            "bin/magento",
+            "#!/bin/sh\nbin/cli bin/magento \"$@\"\n",
+        );
+        write_executable(
+            project.path(),
+            "bin/clinotty",
+            include_str!("fixtures/maintenance/launcher.py"),
+        );
+        write_file(project.path(), "src/composer.lock", "{}");
+        let package = json!({"name":"acme/pkg","version":"1.0","dist":{"reference":"1234"}});
+        for (check, observation, reason) in [
+            (
+                "composer_install",
+                json!({"validationExit":1}),
+                "lock_validation_failed",
+            ),
+            (
+                "composer_install",
+                json!({"inventory":{"locked":[package,package],"lockedDev":[],"installed":[]}}),
+                "inventory_ambiguous",
+            ),
+            (
+                "ece_patches",
+                json!({"expected":{"available":false,"cloud":false,"items":[]}}),
+                "no_cloud_patches",
+            ),
+            (
+                "ece_patches",
+                json!({"expected":{"available":false,"cloud":true,"environment":"production","items":["m2-hotfixes/file.patch"]}}),
+                "patch_unknown",
+            ),
+            (
+                "ece_patches",
+                json!({"expected":{"available":true,"items":[]}}),
+                "no_expected_patches",
+            ),
+            (
+                "ece_patches",
+                json!({"expected":{"available":true,"items":["Q-1"]},"rows":{"unexpected":true}}),
+                "patch_unknown",
+            ),
+            (
+                "cache_clean",
+                json!({"cache":["--all"]}),
+                "cache_ids_unknown",
+            ),
+            (
+                "cache_clean",
+                json!({"cache":(0..501).map(|id| format!("cache_{id}")).collect::<Vec<_>>()}),
+                "probe_incomplete",
+            ),
+        ] {
+            write_file(project.path(), "observation.json", observation.to_string());
+            let reply = server.json(TOOL, json!({"mode":"verify","checkIds":[check]}));
+            let findings = reply["findings"].as_array().unwrap();
+            assert!(!findings.is_empty(), "{observation}: {reply}");
+            assert!(
+                findings.iter().all(|finding| finding["reasonId"] == reason
+                    && finding.get("suggestedCommand").is_none()),
+                "{observation}: {findings:?}"
+            );
+        }
     }
 }

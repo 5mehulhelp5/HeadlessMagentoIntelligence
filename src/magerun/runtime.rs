@@ -1,6 +1,5 @@
 use std::{
     collections::BTreeSet,
-    env,
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
@@ -14,7 +13,7 @@ use crate::cli_environment::{self, Wrapper, confined, ddev, executable, is_mager
 
 use crate::protocol::Cancellation;
 
-use super::{Failure, process};
+use crate::probe::{self, Failure};
 
 const HEADER_BYTES: u64 = 65_536;
 const FINGERPRINT_NAMES: &[&str] = &[
@@ -176,7 +175,7 @@ impl Plan<'_> {
                 "-f".into(),
                 target.clone(),
             ];
-            let result = process::run(&argv, &self.cwd, cancelled)?;
+            let result = probe::run(&argv, &self.cwd, cancelled)?;
             if !result.status.success() {
                 return Err(if result.stderr.iter().all(u8::is_ascii_whitespace) {
                     Failure::new(
@@ -200,48 +199,8 @@ impl Plan<'_> {
         if let Runtime::Ddev(ddev) = self.runtime
             && !*ddev_checked
         {
-            let mut argv = vec![
-                self.argv[0].clone(),
-                "describe".into(),
-                "--skip-hooks".into(),
-                "--json-output".into(),
-            ];
-            if let Some(name) = ddev.configuration.string("name") {
-                // Use the positional name expected by DDEV, treating it as data.
-                if name.starts_with('-') {
-                    return Err(Failure::new(
-                        "invalid_configuration",
-                        "The DDEV project name cannot start with a hyphen.",
-                    ));
-                }
-                argv.push(name.to_owned());
-            }
-            let result = process::run(&argv, &ddev.project_root, cancelled)?;
-            let status = [&result.stdout, &result.stderr]
-                .into_iter()
-                .flat_map(|stream| stream.split(|byte| *byte == b'\n'))
-                .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-                .find_map(|line| {
-                    line.pointer("/raw/status")
-                        .and_then(Value::as_str)
-                        .filter(|status| !status.is_empty())
-                        .map(str::to_owned)
-                });
-            match status.as_deref() {
-                Some("running") if result.status.success() => *ddev_checked = true,
-                Some(status) if status != "running" => {
-                    return Err(Failure::new(
-                        "environment_not_running",
-                        "DDEV did not report a running project. Check its status before retrying.",
-                    ));
-                }
-                _ => {
-                    return Err(Failure::new(
-                        "runtime_unavailable",
-                        "DDEV could not report project status with hooks disabled.",
-                    ));
-                }
-            }
+            probe::require_ddev_running(ddev, cancelled)?;
+            *ddev_checked = true;
         }
         let mut argv = self.argv.clone();
         if self.argv[0] == "php" {
@@ -253,7 +212,7 @@ impl Plan<'_> {
             })?)?;
         }
         argv.extend(arguments.iter().map(|value| (*value).to_owned()));
-        let result = process::run(&argv, &self.cwd, cancelled)?;
+        let result = probe::run(&argv, &self.cwd, cancelled)?;
         if result.status.success() {
             Ok(result.stdout)
         } else if self.is_ddev() {
@@ -330,7 +289,7 @@ fn plan_local<'a>(project: &Path, magento: &Path, wrapper: &Wrapper) -> Result<P
             .split(|byte| *byte == b'\n')
             .next()
             .and_then(|line| std::str::from_utf8(line).ok())
-            .and_then(php_shebang);
+            .and_then(cli_environment::php_shebang);
         if raw_php || shebang.is_some() {
             let mut argv = Vec::new();
             if raw_php || !cfg!(unix) || !executable(&checked) {
@@ -342,7 +301,7 @@ fn plan_local<'a>(project: &Path, magento: &Path, wrapper: &Wrapper) -> Result<P
             ]);
             let php = match shebang {
                 Some((interpreter, false)) if argv[0] != "php" => Some(PathBuf::from(interpreter)),
-                _ => find_php(
+                _ => cli_environment::find_executable(
                     shebang
                         .filter(|_| argv[0] != "php")
                         .map_or("php", |(name, _)| name),
@@ -445,30 +404,4 @@ fn forward_target(target: &str) -> Option<&str> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte)))
     .then_some(name)
-}
-
-fn php_shebang(line: &str) -> Option<(&str, bool)> {
-    let mut words = line.strip_prefix("#!")?.split_ascii_whitespace();
-    let interpreter = words.next()?;
-    let (binary, env_php) = if interpreter == "/usr/bin/env" {
-        (words.next()?, true)
-    } else {
-        (Path::new(interpreter).file_name()?.to_str()?, false)
-    };
-    let suffix = binary.strip_prefix("php")?;
-    (Path::new(interpreter).is_absolute()
-        && suffix
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'.')
-        && words.next().is_none())
-    .then_some((if env_php { binary } else { interpreter }, env_php))
-}
-
-fn find_php(name: &str) -> Option<PathBuf> {
-    env::var_os("PATH").and_then(|path| {
-        env::split_paths(&path)
-            .filter(|directory| directory.is_absolute())
-            .map(|directory| directory.join(name))
-            .find(|launcher| launcher.is_file() && executable(launcher))
-    })
 }
