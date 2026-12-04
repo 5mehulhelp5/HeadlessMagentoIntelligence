@@ -181,7 +181,7 @@ impl Configuration {
         arguments
     }
 
-    fn report(&self) -> Value {
+    pub(crate) fn report(&self) -> Value {
         let mut report = json!({
             "status":if self.error.is_some() {"invalid_configuration"} else {"parsed"},
             "files":self.files,"settings":self.settings,"sources":self.sources,

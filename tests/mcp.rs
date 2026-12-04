@@ -242,7 +242,7 @@ fn stdio_replays_pinned_hce_module_contract() {
     let legacy_tools = samples["tools_list"]["reply"]["result"]["tools"]
         .as_array()
         .unwrap();
-    assert_eq!(advertised.len(), 7);
+    assert_eq!(advertised.len(), 8);
     for tool in advertised {
         let legacy = legacy_tools
             .iter()
@@ -1779,4 +1779,541 @@ fn stdio_handles_notifications_and_invalid_frames() {
     server.send(&"a".repeat(1024 * 1024));
     assert_eq!(server.receive()["error"]["code"], -32700);
     assert_eq!(server.request("ping", json!({}))["result"], json!({}));
+}
+
+#[cfg(unix)]
+mod magerun {
+    use super::*;
+
+    const TOOL: &str = "magento_magerun";
+    const CATALOGUE: &str = r#"{"application":{"name":"n98-magerun2","version":"9.1.0"},"commands":[{"name":"sys:info","description":"System information","usage":["info","sys:info","info","with arguments"]},{"name":"cache:list","description":"List caches"},{"name":"_complete","hidden":true},{"name":"mcp:server:start"}]}"#;
+    const LAUNCHER: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> probes
+case "$1/$3" in
+  test/bin/n98-magerun2.phar) exit 0 ;;
+  php/--version) printf 'n98-magerun2 9.1.0\n' ;;
+  php/list) printf '%s\n' 'CATALOGUE' ;;
+  php/help) printf '{"name":"%s","definition":{"options":{"include":{},"--exclude":{}}}}\n' "$4" ;;
+  *) exit 99 ;;
+esac
+"#;
+
+    fn start(project: &TempDir, state: &TempDir, path: Option<&Path>) -> Mcp {
+        fs::create_dir_all(project.path().join("src")).unwrap();
+        let mut server =
+            Mcp::start_with_path(project.path(), state.path(), path.map(Path::as_os_str));
+        server.initialize();
+        assert_eq!(server.configure()["status"], "ok");
+        server
+    }
+
+    fn docker(project: &Path) {
+        write_file(project, "compose.yaml", "services: {}\n");
+        write_executable(
+            project,
+            "bin/magerun2",
+            "#!/bin/sh\nexec bin/cli php bin/n98-magerun2.phar \"$@\"\n",
+        );
+        write_file(project, "src/bin/n98-magerun2", "<?php");
+        write_executable(
+            project,
+            "bin/clinotty",
+            &LAUNCHER.replace("CATALOGUE", CATALOGUE),
+        );
+    }
+
+    #[test]
+    fn metadata_pagination_aliases_and_config_share_verified_runtime() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        docker(project.path());
+        let mut server = start(&project, &state, None);
+        let help = server.json(TOOL, json!({"mode":"help"}));
+        assert!(help.to_string().contains("command_help"));
+        let status = server.json(TOOL, json!({}));
+        assert_eq!(status["status"], "detected");
+        assert_eq!(status["invocation"]["runtime"], "docker_wrapper");
+        assert_eq!(status["searchRoots"], json!([".", "src"]));
+        assert_eq!(status["selected"]["identityVerified"], false);
+        assert!(
+            status["alternatives"][0]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("src/bin/n98-magerun2")
+        );
+        let log = project.path().join("probes");
+        assert!(!log.exists());
+        let invalid = server.json(TOOL, json!({"mode":"command_help","command":"sys:info; x"}));
+        assert_eq!(invalid["status"], "invalid_request");
+        assert!(!log.exists());
+
+        let page = server.json(TOOL, json!({"mode":"commands","limit":1,"offset":1}));
+        assert_eq!(page["status"], "ok", "{page}");
+        assert_eq!(page["total"], 3);
+        assert_eq!(page["nextOffset"], 2);
+        assert_eq!(page["commands"][0]["name"], "mcp:server:start");
+        assert_eq!(page["selected"]["identityVerified"], true);
+        assert_eq!(page["metadata"]["expiresAfterSeconds"], 300);
+        let filtered = server.json(TOOL, json!({"mode":"commands","search":"INFO"}));
+        assert_eq!(filtered["cached"], true);
+        assert_eq!(
+            filtered["commands"],
+            json!([{"name":"sys:info","description":"System information","aliases":["info"]}])
+        );
+        let command = server.json(TOOL, json!({"mode":"command_help","command":"info"}));
+        assert_eq!(command["command"]["name"], "sys:info");
+        let known = server.json(TOOL, json!({"mode":"command_help","command":"sys:info"}));
+        assert_eq!(known["command"], command["command"]);
+        let unknown = server.json(TOOL, json!({"mode":"command_help","command":"missing"}));
+        assert_eq!(unknown["status"], "unknown_command");
+        let config = server.json(
+            TOOL,
+            json!({"mode":"mcp_config","include":"sys:* @readonly","exclude":"cache:*"}),
+        );
+        assert_eq!(config["serverStarted"], false);
+        assert_eq!(config["configurationWritten"], false);
+        let entry = &config["configuration"]["mcpServers"]["magento-magerun2"];
+        assert_eq!(
+            entry["args"],
+            json!([
+                "php",
+                "bin/n98-magerun2.phar",
+                "mcp:server:start",
+                "--no-ansi",
+                "--no-interaction",
+                "--include=sys:* @readonly",
+                "--exclude=cache:*"
+            ])
+        );
+        assert_eq!(
+            entry["cwd"],
+            project.path().canonicalize().unwrap().to_str().unwrap()
+        );
+        assert_eq!(entry["env"], json!({"NO_COLOR":"1"}));
+        let inferred = server.json(TOOL, json!({"mode":"mcp_config"}));
+        assert_eq!(
+            inferred
+                .pointer("/configuration/mcpServers/magento-magerun2/args/5")
+                .unwrap(),
+            "--include=sys:info cache:list"
+        );
+        let probes = fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            probes.lines().collect::<Vec<_>>(),
+            [
+                "test -f bin/n98-magerun2.phar",
+                "php bin/n98-magerun2.phar --version --no-ansi --no-interaction",
+                "php bin/n98-magerun2.phar list --format=json --no-ansi --no-interaction",
+                "php bin/n98-magerun2.phar help sys:info --format=json --no-ansi --no-interaction",
+                "php bin/n98-magerun2.phar help mcp:server:start --format=json --no-ansi --no-interaction",
+            ]
+        );
+        assert_eq!(server.json(TOOL, json!({}))["status"], "cached");
+        write_file(project.path(), "src/composer.lock", "{}");
+        assert_eq!(server.json(TOOL, json!({}))["status"], "detected");
+        assert_eq!(fs::read_to_string(&log).unwrap(), probes);
+        assert_eq!(
+            server.json(TOOL, json!({"mode":"commands"}))["cached"],
+            false
+        );
+        assert_eq!(
+            server.json(TOOL, json!({"refresh":true}))["status"],
+            "detected"
+        );
+        assert_eq!(
+            server.json(TOOL, json!({"mode":"commands","refresh":true}))["cached"],
+            false
+        );
+    }
+
+    #[test]
+    fn ddev_probes_only_running_projects_using_discovered_cwd() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let path = TempDir::new().unwrap();
+        write_file(
+            project.path(),
+            ".ddev/config.yaml",
+            "name: shop\nworking_dir: {web: /var/www/store}\n",
+        );
+        write_file(project.path(), "runtime", "stopped");
+        write_executable(
+            path.path(),
+            "ddev",
+            &r#"#!/bin/sh
+case "$1" in
+  describe)
+    printf '%s\n' "$*" >> preflight
+    read -r status < runtime
+    printf 'notice\n{"raw":{"status":"%s","password":"PRIVATE"}}\n' "$status"
+    ;;
+  exec)
+    printf '%s\n' "$*" >> exec_log
+    case "$8" in
+      --version) printf 'n98-magerun2 Dev\n' ;;
+      list) printf '%s\n' 'CATALOGUE' ;;
+      *) exit 99 ;;
+    esac
+    ;;
+  *) exit 99 ;;
+esac
+"#
+            .replace("CATALOGUE", CATALOGUE),
+        );
+        let mut server = start(&project, &state, Some(path.path()));
+        let status = server.json(TOOL, json!({}));
+        assert_eq!(status["status"], "detected");
+        assert_eq!(
+            &status["invocation"]["argv"].as_array().unwrap()[1..],
+            json!([
+                "exec",
+                "--raw",
+                "--service=web",
+                "--project=shop",
+                "--dir=/var/www/store",
+                "--",
+                "magerun2"
+            ])
+            .as_array()
+            .unwrap()
+        );
+        assert!(!project.path().join("preflight").exists());
+        let stopped = server.json(TOOL, json!({"mode":"commands"}));
+        assert_eq!(stopped["status"], "environment_not_running");
+        assert!(!stopped.to_string().contains("PRIVATE"));
+        assert!(!project.path().join("src/exec_log").exists());
+        write_file(project.path(), "runtime", "running");
+        let running = server.json(TOOL, json!({"mode":"commands"}));
+        assert_eq!(running["status"], "ok", "{running}");
+        assert_eq!(
+            fs::read_to_string(project.path().join("preflight"))
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["describe --skip-hooks --json-output shop"; 2]
+        );
+        assert_eq!(
+            fs::read_to_string(project.path().join("src/exec_log"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn ddev_describe_failure_and_missing_installation_stay_on_selected_runtime() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let path = TempDir::new().unwrap();
+        write_file(project.path(), ".ddev/config.yaml", "name: shop\n");
+        let mut server = start(&project, &state, Some(path.path()));
+        let requests = json!({"mode":"commands"});
+        write_executable(
+            path.path(),
+            "ddev",
+            "#!/bin/sh\ncase \"$1\" in\n  describe) printf 'unknown flag: --skip-hooks' >&2; exit 1 ;;\n  *) printf unexpected > unexpected ;;\nesac\n",
+        );
+        assert_eq!(
+            server.json(TOOL, requests.clone())["status"],
+            "runtime_unavailable"
+        );
+        assert!(!project.path().join("src/unexpected").exists());
+        write_executable(
+            path.path(),
+            "ddev",
+            r#"#!/bin/sh
+case "$1" in
+  describe) printf '{"raw":{"status":"running"}}\n' ;;
+  exec) exit 127 ;;
+esac
+"#,
+        );
+        assert_eq!(
+            server.json(TOOL, requests)["status"],
+            "missing_installation"
+        );
+    }
+
+    #[test]
+    fn unsupported_wrapper_wins_over_ddev_and_is_never_run() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        write_executable(
+            project.path(),
+            "src/bin/magerun2",
+            "#!/bin/sh\nprintf bad > executed\n",
+        );
+        write_file(project.path(), ".ddev/config.yaml", "name: shop\n");
+        let mut server = start(&project, &state, Some(state.path()));
+        let unsupported = server.json(TOOL, json!({"mode":"commands"}));
+        assert_eq!(unsupported["status"], "unsupported_wrapper");
+        assert_eq!(unsupported["alternatives"][0]["runtime"], "ddev");
+        assert!(!project.path().join("src/executed").exists());
+        fs::remove_file(project.path().join("src/bin/magerun2")).unwrap();
+        assert_eq!(
+            server.json(TOOL, json!({"mode":"status"}))["status"],
+            "missing_launcher"
+        );
+    }
+
+    #[test]
+    fn local_forwarding_probes_use_php_and_validate_metadata() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let path = TempDir::new().unwrap();
+        write_file(
+            project.path(),
+            "src/bin/magerun",
+            "#!/bin/sh\nexec php vendor/bin/magerun \"$@\"\n",
+        );
+        let target = write_file(project.path(), "src/vendor/bin/magerun", "<?php");
+        let script = r#"#!/bin/sh
+printf '%s\n' "$*" >> probes
+case "$3" in
+  --version) printf '%s\n' 'VERSION' ;;
+  list) printf '%s\n' 'CATALOGUE' ;;
+  help) printf '%s\n' 'DEFINITION' ;;
+  *) exit 99 ;;
+esac
+"#;
+        let install = |version, catalogue, definition| {
+            write_executable(
+                path.path(),
+                "php",
+                &script
+                    .replace("VERSION", version)
+                    .replace("CATALOGUE", catalogue)
+                    .replace("DEFINITION", definition),
+            );
+        };
+        install("n98-magerun 1.0", CATALOGUE, "{}");
+        let mut server = start(&project, &state, Some(path.path()));
+        let status = server.json(TOOL, json!({}));
+        assert_eq!(status["selected"]["family"], "unverified_alias");
+        assert_eq!(status["invocation"]["argv"][0], "php");
+        assert_eq!(
+            status["invocation"]["argv"][1],
+            target.canonicalize().unwrap().to_str().unwrap()
+        );
+        let log = project.path().join("src/probes");
+        let commands = json!({"mode":"commands"});
+        assert_eq!(
+            server.json(TOOL, commands.clone())["status"],
+            "incompatible_tool"
+        );
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+        for bad in [
+            r#"noise {"commands":[{"name":"sys:info"}]}"#,
+            r#"{"commands":[{"name":"--version"}]}"#,
+            r#"{"commands":[]}"#,
+            r#"{"commands":[{"name":5}]}"#,
+        ] {
+            install("n98-magerun2-dev", bad, "{}");
+            assert_eq!(
+                server.json(TOOL, commands.clone())["status"],
+                "invalid_output"
+            );
+            assert_eq!(server.json(TOOL, json!({}))["status"], "detected");
+        }
+        let no_native = r#"{"commands":[{"name":"sys:info"}]}"#;
+        install("n98-magerun2-dev", no_native, "misleading");
+        assert_eq!(
+            server.json(TOOL, json!({"mode":"mcp_config"}))["status"],
+            "native_mcp_unavailable"
+        );
+        assert_eq!(
+            server.json(TOOL, json!({"mode":"command_help","command":"sys:info"}))["status"],
+            "invalid_output"
+        );
+        assert_eq!(server.json(TOOL, json!({}))["status"], "detected");
+        install(
+            "n98-magerun2",
+            CATALOGUE,
+            r#"{"name":"mcp:server:start","definition":{"options":{"include":{}}}}"#,
+        );
+        assert_eq!(
+            server.json(TOOL, json!({"mode":"mcp_config","exclude":"cache:*"}))["status"],
+            "native_mcp_filtering_unavailable"
+        );
+        fs::remove_file(path.path().join("php")).unwrap();
+        assert_eq!(server.json(TOOL, commands)["status"], "missing_launcher");
+    }
+
+    #[test]
+    fn docker_preflight_failures_do_not_fall_back_to_nested_magerun() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        docker(project.path());
+        let launcher = "bin/clinotty";
+        let arguments = json!({"mode":"commands"});
+        let mut server = start(&project, &state, None);
+        for (script, status) in [
+            ("exit 1", "missing_installation"),
+            ("printf unavailable >&2; exit 1", "runtime_unavailable"),
+        ] {
+            write_executable(
+                project.path(),
+                launcher,
+                &format!(
+                    "#!/bin/sh\n[ \"$1\" = test ] || printf unexpected > unexpected\n{script}\n"
+                ),
+            );
+            assert_eq!(server.json(TOOL, arguments.clone())["status"], status);
+            assert!(!project.path().join("unexpected").exists());
+        }
+        fs::remove_file(project.path().join(launcher)).unwrap();
+        assert_eq!(server.json(TOOL, arguments)["status"], "missing_launcher");
+    }
+
+    #[test]
+    fn validates_request_and_handles_absent_or_invalid_environment() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let mut server = Mcp::start(project.path(), state.path());
+        server.initialize();
+        assert_eq!(server.json(TOOL, json!({"mode":"help"}))["tool"], TOOL);
+        assert_eq!(server.json(TOOL, json!({}))["status"], "disabled");
+        fs::create_dir(project.path().join("src")).unwrap();
+        assert_eq!(server.configure()["status"], "ok");
+        for args in [
+            json!({"mode":"x"}),
+            json!({"offset":-1}),
+            json!({"limit":101}),
+            json!({"search":"x".repeat(201)}),
+            json!({"exclude":"sys:*; pwd"}),
+        ] {
+            assert_eq!(server.json(TOOL, args)["status"], "invalid_request");
+        }
+        let absent = server.json(TOOL, json!({}));
+        assert_eq!(absent["status"], "not_found");
+        assert!(absent["selected"].is_null());
+        write_file(
+            project.path(),
+            ".ddev/config.yaml",
+            "working_dir: {web: true}",
+        );
+        assert_eq!(
+            server.json(TOOL, json!({}))["status"],
+            "invalid_configuration"
+        );
+    }
+
+    #[test]
+    fn cancelling_a_probe_keeps_the_stdio_session_alive() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let (mut server, pid) = start_slow_probe(&project, &state);
+        cancel_probe(&mut server);
+        assert_probe_cancelled(&mut server, project.path(), pid);
+        assert_eq!(server.json(TOOL, json!({}))["status"], "detected");
+    }
+
+    #[test]
+    fn cancellation_reaches_the_active_probe_when_the_request_queue_is_full() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let (mut server, pid) = start_slow_probe(&project, &state);
+        for id in 1..=17 {
+            server.send(&json!({"jsonrpc":"2.0","id":id,"method":"ping"}).to_string());
+        }
+        cancel_probe(&mut server);
+        assert_probe_cancelled(&mut server, project.path(), pid);
+        for id in 1..=16 {
+            let response = server.receive();
+            assert_eq!(response["id"], id);
+            assert_eq!(response["result"], json!({}));
+        }
+        let rejected = server.receive();
+        assert_eq!(rejected["id"], 17);
+        assert_eq!(rejected["error"]["code"], -32000);
+        assert_eq!(server.json(TOOL, json!({}))["status"], "detected");
+    }
+
+    #[test]
+    fn stdin_eof_cancels_the_active_probe_and_discards_queued_requests() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let (mut server, pid) = start_slow_probe(&project, &state);
+        for id in 1..=17 {
+            server.send(&json!({"jsonrpc":"2.0","id":id,"method":"ping"}).to_string());
+        }
+        drop(server.input.take());
+        assert_probe_cancelled(&mut server, project.path(), pid);
+        let mut line = String::new();
+        assert_eq!(server.output.read_line(&mut line).unwrap(), 0, "{line}");
+        assert!(server.child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn exhausting_the_overload_reply_buffer_stops_the_session_and_reaps_the_probe() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let (mut server, pid) = start_slow_probe(&project, &state);
+        for id in 1..=33 {
+            server.send(&json!({"jsonrpc":"2.0","id":id,"method":"ping"}).to_string());
+        }
+        assert_probe_cancelled(&mut server, project.path(), pid);
+        let mut line = String::new();
+        assert_eq!(server.output.read_line(&mut line).unwrap(), 0, "{line}");
+        assert!(!server.child.wait().unwrap().success());
+    }
+
+    fn start_slow_probe(project: &TempDir, state: &TempDir) -> (Mcp, libc::pid_t) {
+        docker(project.path());
+        write_executable(
+            project.path(),
+            "bin/clinotty",
+            &r#"#!/bin/sh
+case "$1/$3" in
+  test/bin/n98-magerun2.phar) exit 0 ;;
+  php/--version)
+    printf '%s\n' "$$" > started
+    /bin/sleep 5
+    printf 'n98-magerun2 9.1.0\n'
+    ;;
+  php/list)
+    printf 'list\n' > next-probe
+    printf '%s\n' 'CATALOGUE'
+    ;;
+  *) exit 99 ;;
+esac
+"#
+            .replace("CATALOGUE", CATALOGUE),
+        );
+        let mut server = start(project, state, None);
+        server.send(&json!({"jsonrpc":"2.0","id":"probe","method":"tools/call","params":{"name":TOOL,"arguments":{"mode":"commands"}}}).to_string());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let pid = loop {
+            if let Some(pid) = fs::read_to_string(project.path().join("started"))
+                .ok()
+                .and_then(|text| text.trim().parse::<libc::pid_t>().ok())
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "probe never started");
+            thread::sleep(Duration::from_millis(10));
+        };
+        (server, pid)
+    }
+
+    fn cancel_probe(server: &mut Mcp) {
+        server.send(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"probe"}}"#);
+    }
+
+    fn assert_probe_cancelled(server: &mut Mcp, project: &Path, pid: libc::pid_t) {
+        let reply = server.receive();
+        assert_eq!(reply["id"], "probe");
+        assert_eq!(
+            serde_json::from_str::<Value>(text(&reply)).unwrap()["status"],
+            "cancelled"
+        );
+        assert!(!project.join("next-probe").exists());
+        // A signal of zero only checks whether the launcher still exists.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
 }

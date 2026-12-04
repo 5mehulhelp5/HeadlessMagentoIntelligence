@@ -405,13 +405,13 @@ fn wrapper_help(name: &str) -> (&'static str, &'static str, Option<&'static str>
     }
 }
 
-fn is_magerun(name: &str) -> bool {
+pub(crate) fn is_magerun(name: &str) -> bool {
     MAGERUN_NAMES
         .iter()
         .any(|candidate| candidate.eq_ignore_ascii_case(name))
 }
 
-fn confined(project: &Path, path: &Path) -> Option<PathBuf> {
+pub(crate) fn confined(project: &Path, path: &Path) -> Option<PathBuf> {
     let target = path.canonicalize().ok()?;
     (path.starts_with(project) && target.starts_with(project)).then_some(target)
 }
@@ -425,7 +425,7 @@ fn directory_entries(project: &Path, directory: &Path) -> io::Result<Vec<PathBuf
     Ok(files)
 }
 
-fn relative(project: &Path, path: &Path) -> String {
+pub(crate) fn relative(project: &Path, path: &Path) -> String {
     discovery::relative(project, path).unwrap_or_else(|_| path.display().to_string())
 }
 
@@ -438,14 +438,14 @@ fn can_access(path: &Path, mode: libc::c_int) -> bool {
     })
 }
 
-fn readable(path: &Path) -> bool {
+pub(crate) fn readable(path: &Path) -> bool {
     #[cfg(unix)]
     return can_access(path, libc::R_OK);
     #[cfg(not(unix))]
     fs::File::open(path).is_ok()
 }
 
-fn executable(path: &Path) -> bool {
+pub(crate) fn executable(path: &Path) -> bool {
     #[cfg(unix)]
     return can_access(path, libc::X_OK);
     #[cfg(not(unix))]
@@ -456,7 +456,7 @@ fn executable(path: &Path) -> bool {
     })
 }
 
-fn shell_quote(word: &str) -> String {
+pub(crate) fn shell_quote(word: &str) -> String {
     if !word.is_empty()
         && word
             .bytes()

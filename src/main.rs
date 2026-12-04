@@ -43,7 +43,7 @@ fn main() -> Result<()> {
     };
     serve(
         Project::open(&project, &state_dir)?,
-        io::stdin().lock(),
+        io::BufReader::new(io::stdin()),
         io::stdout().lock(),
     )
 }
