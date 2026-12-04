@@ -13,7 +13,7 @@ I started this project for my own Magento work. It's a work in progress, and if 
 
 ## Rust preview
 
-The Rust preview serves `magento_inspect/module`, `magento_diagnostics`, `configure_magento_project`, `get_magento_root_path`, `magento_intelligence`, and `magento_skills` over MCP stdio. Module lookup uses an SQLite index.
+The Rust preview serves `magento_inspect/module`, `magento_diagnostics`, `configure_magento_project`, `get_magento_root_path`, `describe_magento_cli_environment`, `magento_intelligence`, and `magento_skills` over MCP stdio. Module lookup uses an SQLite index.
 
 Build with Rust 1.89 or newer.
 
@@ -31,6 +31,8 @@ The module preview discovers declarations in the configured root, `app/code`, an
 Call `magento_skills` with `{"agentTarget":"agents"}` to check installed bundles, or with `{"mode":"install","skills":["magento-inspect"],"agentTarget":"agents"}` to install a selected bundle. The tool works before Magento setup and installs into the checkout's `.agents/skills/` folder for that target. The guides are based on Magento's `2026.3.7-alpha-2` release. [Bundled skill attribution](skills/COPYING.txt) · [OSL-3.0 license](skills/LICENSE.txt)
 
 Call `magento_diagnostics` with `{"mode":"help"}` to see the XML rules and limits. After configuring Magento, call it with `{"mode":"check","filePath":"src/app/code/Acme/Catalog/etc/module.xml"}` to check one saved UTF-8 XML file. Paths are relative to the checkout. Findings include 1-based lines and columns and exclusive-end UTF-16 ranges using normalized line endings.
+
+After configuring Magento, call `describe_magento_cli_environment` to see local wrappers, their working directories, and DDEV settings. The report ranks wrappers using the nearest in-project Docker Compose file and reads project command metadata without invoking the commands.
 
 ## Regression tests
 

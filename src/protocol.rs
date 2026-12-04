@@ -3,7 +3,7 @@ use std::io::{BufRead, Write};
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::{diagnostics, inspect, project::Project, skills};
+use crate::{cli_environment, diagnostics, inspect, project::Project, skills};
 
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -11,6 +11,7 @@ const MAX_LINE_BYTES: usize = 1024 * 1024;
 #[derive(Clone, Copy)]
 enum Tool {
     Configure,
+    DescribeCliEnvironment,
     Root,
     Diagnostics,
     Inspect,
@@ -18,8 +19,9 @@ enum Tool {
     Skills,
 }
 
-const TOOLS: [Tool; 6] = [
+const TOOLS: [Tool; 7] = [
     Tool::Configure,
+    Tool::DescribeCliEnvironment,
     Tool::Root,
     Tool::Diagnostics,
     Tool::Inspect,
@@ -31,6 +33,7 @@ impl Tool {
     fn name(self) -> &'static str {
         match self {
             Self::Configure => "configure_magento_project",
+            Self::DescribeCliEnvironment => "describe_magento_cli_environment",
             Self::Root => "get_magento_root_path",
             Self::Diagnostics => "magento_diagnostics",
             Self::Inspect => "magento_inspect",
@@ -46,6 +49,11 @@ impl Tool {
                 json!({"action":{"type":"string"}, "magentoPath":{"type":"string"},
                     "enabled":{"type":"boolean"}, "cliToolCandidates":{"type":"array","items":{"type":"string"}},
                     "excludeGeneratedFiles":{"type":"boolean"}}),
+                &[],
+            ),
+            Self::DescribeCliEnvironment => (
+                "Describe project-local Magento, PHP, Composer and Magerun wrappers, Docker Compose priority, working directories, and DDEV configuration and commands. Reads project files and launcher metadata without running commands.",
+                json!({}),
                 &[],
             ),
             Self::Root => (
@@ -83,7 +91,7 @@ impl Tool {
         let (description, properties, required) = self.details();
         let mut schema = json!({"name":self.name(), "description":description,
             "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}});
-        if matches!(self, Self::Diagnostics) {
+        if matches!(self, Self::Diagnostics | Self::DescribeCliEnvironment) {
             schema["annotations"] = json!({"readOnlyHint":true});
         }
         schema
@@ -92,6 +100,7 @@ impl Tool {
     fn call(self, project: &mut Project, args: &Value) -> String {
         match self {
             Self::Configure => project.configure(args).to_string(),
+            Self::DescribeCliEnvironment => cli_environment::describe(project).to_string(),
             Self::Root => project.root().to_string(),
             Self::Diagnostics => diagnostics::execute(project, args).to_string(),
             Self::Inspect => inspect::inspect(project, args),
