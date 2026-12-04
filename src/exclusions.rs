@@ -17,7 +17,7 @@ use self::policy::{Entry, Skipped, cache_directories, normalize};
 
 mod policy;
 
-pub(crate) use policy::{Policy, Scope};
+pub(crate) use policy::{PROTECTED, Policy, Scope};
 pub(crate) const MAX_PATHS: usize = policy::MAX_PATHS;
 pub(crate) const MAX_MANAGED_PATHS: usize = policy::MAX_MANAGED_PATHS;
 
@@ -33,6 +33,15 @@ pub(crate) fn policy(settings: &Settings) -> Policy {
             Vec::new()
         },
     }
+}
+
+pub(crate) fn resolve_scope(project: &Path, root: &Path, policy: &Policy) -> Scope {
+    let caches = if policy.active {
+        cache_directories(project, root).0
+    } else {
+        Vec::new()
+    };
+    policy.scope(project, root, &caches)
 }
 
 fn root(project: &Project, settings: &Settings) -> Option<PathBuf> {
@@ -119,13 +128,10 @@ pub(crate) fn status(project: &Project) -> String {
         scope.entries.len()
     ));
     let refresh_pending = settings.enabled
-        && match project.index.as_ref().filter(|index| index.root() == root) {
-            Some(index) => index.exclusion_refresh_pending(&policy),
-            None => !project
-                .index_database(&root)
-                .and_then(|database| Index::has_committed_policy(&database, &policy))
-                .unwrap_or(false),
-        };
+        && !project
+            .index_database(&root)
+            .and_then(|database| Index::has_committed_policy(&database, &policy))
+            .unwrap_or(false);
     lines.push(pending_line(refresh_pending));
     lines.join("\n")
 }
@@ -198,19 +204,16 @@ pub(crate) fn configure(project: &mut Project, args: &Value, cancelled: &Cancell
     let mut proposed = plan(project, root.as_deref(), &proposed_policy, &caches);
     proposed.skipped.extend(cache_skipped);
     proposed.skipped.extend(skipped);
-    let current_paths = if root.is_some() {
-        current
-            .entries
-            .iter()
-            .map(|entry| entry.path.as_path())
-            .collect::<Vec<_>>()
-    } else {
-        before
-            .managed_exclusion_paths
-            .iter()
-            .map(PathBuf::as_path)
-            .collect()
-    };
+    let mut current_paths = current
+        .entries
+        .iter()
+        .map(|entry| entry.path.as_path())
+        .collect::<Vec<_>>();
+    for path in &before.managed_exclusion_paths {
+        if !current_paths.contains(&path.as_path()) {
+            current_paths.push(path.as_path());
+        }
+    }
     let changes = Delta::new(&current_paths, &proposed);
     if preview {
         return format_preview(&after, &proposed, &changes);

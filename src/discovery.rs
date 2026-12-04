@@ -69,6 +69,65 @@ fn confined_target(project: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
     Ok((target.starts_with(project) && path.starts_with(project)).then_some(target))
 }
 
+/// Follow in-project aliases even when the last component does not exist yet.
+/// Report each link so future edits to an intermediate alias invalidate discovery.
+pub(crate) fn prospective_target(
+    project: &Path,
+    path: &Path,
+    mut on_link: impl FnMut(&Path),
+) -> Option<PathBuf> {
+    let relative = path.strip_prefix(project).ok()?;
+    let mut pending = reversed_components(relative);
+    let mut current = project.to_owned();
+    let mut links = 0;
+    while let Some(part) = pending.pop() {
+        if part == ".." {
+            if current == project {
+                return None;
+            }
+            current.pop();
+            continue;
+        }
+        current.push(part);
+        if let Ok(target) = current.read_link() {
+            on_link(&current);
+            links += 1;
+            if links > 40 {
+                return None;
+            }
+            if target.is_absolute() {
+                if let Ok(relative) = target.strip_prefix(project) {
+                    current = project.to_owned();
+                    pending.extend(reversed_components(relative));
+                } else {
+                    // Absolute aliases can spell an in-project path through a
+                    // symlink above the checkout, such as /var on macOS.
+                    let (base, canonical) = target.ancestors().find_map(|base| {
+                        base.canonicalize()
+                            .ok()
+                            .filter(|path| path.starts_with(project))
+                            .map(|canonical| (base, canonical))
+                    })?;
+                    current = canonical;
+                    pending.extend(reversed_components(target.strip_prefix(base).ok()?));
+                }
+            } else {
+                current.pop();
+                pending.extend(reversed_components(&target));
+            }
+        }
+    }
+    Some(current)
+}
+
+fn reversed_components(path: &Path) -> Vec<std::ffi::OsString> {
+    path.components()
+        .rev()
+        .filter(|component| matches!(component, Component::Normal(_) | Component::ParentDir))
+        .map(|component| component.as_os_str().to_owned())
+        .collect()
+}
+
 pub(crate) fn composer_manifest(project: &Path, magento: &Path) -> io::Result<Option<PathBuf>> {
     // Layout metadata can live in an excluded directory through a project symlink.
     Ok(confined_target(project, &magento.join("composer.json"))?.filter(|path| path.is_file()))
@@ -131,12 +190,7 @@ fn packages(project: &Path, magento: &Path, root: &Path, scope: &Scope) -> Resul
     Ok(modules)
 }
 
-pub(crate) fn modules(
-    project: &Path,
-    magento: &Path,
-    scope: &Scope,
-    manifest: Option<&Path>,
-) -> Result<BTreeMap<String, Source>> {
+pub(crate) fn composer_vendor_dir(magento: &Path, manifest: Option<&Path>) -> Result<PathBuf> {
     let composer = match manifest {
         Some(target) => {
             let bytes = read_limited(target, MAX_SOURCE_BYTES)?;
@@ -162,8 +216,17 @@ pub(crate) fn modules(
         "Composer vendor-dir must point to a source directory inside the Magento root."
     );
 
+    Ok(magento.join(vendor))
+}
+
+pub(crate) fn modules(
+    project: &Path,
+    magento: &Path,
+    scope: &Scope,
+    vendor_dir: &Path,
+) -> Result<BTreeMap<String, Source>> {
     let mut roots = BTreeMap::from([(magento.to_owned(), magento == project)]);
-    for root in packages(project, magento, &magento.join(vendor), scope)? {
+    for root in packages(project, magento, vendor_dir, scope)? {
         roots.insert(root, false);
     }
     for root in packages(project, magento, &magento.join("app/code"), scope)? {

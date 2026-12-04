@@ -155,7 +155,7 @@ impl Project {
             self.index = Some(Index::open_with_writer(&self.path, root, &database, lock)?);
         }
         let index = self.index.as_mut().expect("index opened above");
-        index.set_exclusion_policy(policy);
+        index.set_exclusion_policy(policy)?;
         Ok(index)
     }
 

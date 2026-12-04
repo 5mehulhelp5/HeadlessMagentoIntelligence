@@ -3309,7 +3309,134 @@ mod exclusions {
     }
 
     #[test]
-    fn excluded_log_writes_do_not_make_warm_lookups_unavailable() {
+    fn reset_lists_a_managed_directory_that_was_replaced_by_a_file() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        fs::create_dir(project.path().join("src")).unwrap();
+        fs::create_dir(project.path().join(".runtime")).unwrap();
+        let mut editor = Mcp::start(project.path(), state.path());
+        editor.initialize();
+        assert_eq!(editor.configure()["status"], "ok");
+        let applied = editor.call(CONFIGURE, json!({"additionalPaths":[".runtime"]}));
+        assert!(
+            applied.contains("Resolved effective exclusions (10):"),
+            "{applied}"
+        );
+        fs::remove_dir(project.path().join(".runtime")).unwrap();
+        write_file(project.path(), ".runtime", "now a file");
+        let reset = editor.call(CONFIGURE, json!({"action":"reset"}));
+        assert!(reset.contains("Removed managed exclusions: 10"), "{reset}");
+        assert!(reset.contains("/.runtime"), "{reset}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_status_leaves_closed_index_files_alone_and_reads_its_committed_state() {
+        use std::{collections::BTreeSet, os::unix::fs::PermissionsExt};
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        write_module(project.path(), "src/app/code/Acme/Module", "Acme_Module");
+        let mut writer = Mcp::start(project.path(), state.path());
+        writer.initialize();
+        assert_eq!(writer.configure()["status"], "ok");
+        assert_eq!(writer.module("Acme_Module")["total"], 1);
+        drop(writer);
+
+        let directory = fs::read_dir(state.path().join("index-v1"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let files = || {
+            fs::read_dir(&directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<BTreeSet<_>>()
+        };
+        let before = files();
+        let mut reader = Mcp::start(project.path(), state.path());
+        reader.initialize();
+        let writable = reader.call(STATUS, json!({}));
+        let after = files();
+        let permissions = fs::metadata(&directory).unwrap().permissions();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o555)).unwrap();
+        let read_only = reader.call(STATUS, json!({}));
+        fs::set_permissions(&directory, permissions).unwrap();
+        assert!(writable.contains("Pending index refresh: no"), "{writable}");
+        assert!(
+            read_only.contains("Pending index refresh: no"),
+            "{read_only}"
+        );
+        assert_eq!(after, before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_and_lookup_exclude_the_same_cache_through_vendor_aliases() {
+        use std::os::unix::fs::symlink;
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, "shared/packages/.cache/test", "Acme_Cached");
+        fs::create_dir_all(root.join("shared/packages/acme")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        symlink("../shared/packages", root.join("src/vendor")).unwrap();
+        symlink("../.cache/test", root.join("shared/packages/acme/linked")).unwrap();
+        let mut server = Mcp::start(root, state.path());
+        server.initialize();
+        assert_eq!(server.configure()["status"], "ok");
+        let status = server.call(STATUS, json!({}));
+        assert!(
+            status.contains("vendor/.cache — Local tool cache [exists]"),
+            "{status}"
+        );
+        assert_eq!(server.module("Acme_Cached")["status"], "no_matches");
+        server.call(CONFIGURE, json!({"action":"reset"}));
+        assert_eq!(server.module("Acme_Cached")["total"], 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_linked_layout_and_vendor_targets_are_discovered_on_creation() {
+        use std::os::unix::fs::symlink;
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, "src/deps/acme/direct", "Acme_Direct");
+        symlink(
+            "../config-output/layout.json",
+            root.join("src/composer.json"),
+        )
+        .unwrap();
+        symlink("../vendor-output/packages", root.join("src/vendor")).unwrap();
+        let mut server = Mcp::start(root, state.path());
+        server.initialize();
+        assert_eq!(server.configure()["status"], "ok");
+        let reply = server.call(
+            CONFIGURE,
+            json!({"additionalPaths":["config-output","vendor-output"]}),
+        );
+        assert!(reply.contains("config-output — User-configured project output directory"));
+        assert_eq!(server.module("Acme_Direct")["status"], "no_matches");
+        write_file(
+            root,
+            "config-output/layout.json",
+            r#"{"config":{"vendor-dir":"deps"}}"#,
+        );
+        await_reply(|| server.module("Acme_Direct"), |reply| reply["total"] == 1);
+
+        write_file(root, "config-output/layout.json", "{}");
+        await_reply(
+            || server.module("Acme_Direct"),
+            |reply| reply["status"] == "no_matches",
+        );
+        write_module(root, "vendor-output/packages/acme/module", "Acme_Linked");
+        await_reply(|| server.module("Acme_Linked"), |reply| reply["total"] == 1);
+    }
+
+    #[test]
+    fn excluded_log_and_atomic_cache_writes_keep_warm_lookups_available() {
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -3317,6 +3444,7 @@ mod exclusions {
         let project = TempDir::new().unwrap();
         let state = TempDir::new().unwrap();
         let path = write_file(project.path(), "src/var/log/system.log", "");
+        let cache = write_file(project.path(), "src/var/cache/test", "");
         for number in 0..800 {
             write_module(
                 project.path(),
@@ -3334,8 +3462,11 @@ mod exclusions {
         let noisy = thread::spawn(move || {
             let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
             let deadline = Instant::now() + Duration::from_secs(8);
+            let temp = cache.with_extension("tmp");
             while !flag.load(Ordering::Relaxed) && Instant::now() < deadline {
                 writeln!(file, "log").unwrap();
+                fs::write(&temp, "cache").unwrap();
+                fs::rename(&temp, &cache).unwrap();
                 thread::sleep(Duration::from_millis(1));
             }
         });

@@ -1,5 +1,7 @@
 use serde::Serialize;
 
+use crate::discovery::prospective_target;
+
 use std::{
     collections::BTreeSet,
     fs,
@@ -27,7 +29,7 @@ const DEFAULTS: [(&str, &str); 9] = [
         "Deployed static view files and frontend assets",
     ),
 ];
-const PROTECTED: &[&str] = &[
+pub(crate) const PROTECTED: &[&str] = &[
     "app/code",
     "app/design",
     "app/etc",
@@ -211,7 +213,7 @@ fn protected_paths(project: &Path, magento: &Path) -> Vec<(&'static str, PathBuf
     let mut paths = Vec::new();
     for &directory in PROTECTED {
         let logical = magento.join(directory);
-        if let Ok((canonical, _)) = canonical_candidate(project, &logical)
+        if let Some(canonical) = prospective_target(project, &logical, |_| {})
             && canonical != logical
         {
             paths.push((directory, canonical));
@@ -359,6 +361,12 @@ pub(super) fn cache_directories(project: &Path, magento: &Path) -> (Vec<String>,
                 break 'scan;
             }
             let Ok(entry) = entry else { continue };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !kind.is_dir() && !kind.is_symlink() {
+                continue;
+            }
             let name = entry.file_name();
             let path = directory.join(&name);
             let relative = path.strip_prefix(magento).ok().and_then(Path::to_str);
@@ -368,9 +376,6 @@ pub(super) fn cache_directories(project: &Path, magento: &Path) -> (Vec<String>,
             {
                 continue;
             }
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
             if name == ".cache" {
                 if kind.is_dir()
                     && let Some(relative) = relative
