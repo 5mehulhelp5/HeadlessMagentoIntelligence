@@ -177,11 +177,14 @@ fn packages(rows: &Value) -> Result<BTreeMap<&str, Identity<'_>>, Failure> {
     for row in rows.as_array().ok_or_else(invalid_output)? {
         let name = safe_field(&row["name"], 256)?;
         let version = safe_field(&row["version"], 256)?;
+        // Composer preserves empty references when serializing package metadata.
         fn reference(value: &Value) -> Result<Option<&str>, Failure> {
             if value.is_null() {
                 Ok(None)
             } else {
-                safe_field(value, 256).map(Some)
+                bounded_text(value, 256)
+                    .map(Some)
+                    .ok_or_else(invalid_output)
             }
         }
         let identity = Identity {
@@ -200,12 +203,15 @@ fn packages(rows: &Value) -> Result<BTreeMap<&str, Identity<'_>>, Failure> {
 }
 
 fn safe_field(value: &Value, limit: usize) -> Result<&str, Failure> {
+    bounded_text(value, limit)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(invalid_output)
+}
+
+fn bounded_text(value: &Value, limit: usize) -> Option<&str> {
     value
         .as_str()
-        .filter(|text| {
-            !text.is_empty() && text.len() <= limit && !text.chars().any(char::is_control)
-        })
-        .ok_or_else(invalid_output)
+        .filter(|text| text.len() <= limit && !text.chars().any(char::is_control))
 }
 
 pub(super) fn patches(runtime: &mut Runtime<'_>) -> Result<Vec<Finding>, Failure> {

@@ -2727,6 +2727,73 @@ exec /bin/sleep 10
     }
 
     #[test]
+    fn composer_accepts_empty_references_and_runs_later_checks() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let mut server = setup(&project, &state, None);
+        write_file(project.path(), "compose.yaml", "services: {}\n");
+        write_executable(
+            project.path(),
+            "bin/magento",
+            "#!/bin/sh\nbin/cli bin/magento \"$@\"\n",
+        );
+        write_executable(
+            project.path(),
+            "bin/clinotty",
+            include_str!("fixtures/maintenance/launcher.py"),
+        );
+        write_file(project.path(), "src/composer.lock", "{}");
+
+        let package = |reference: &Value| {
+            json!({"name":"acme/custom-zip","version":"1.0.0",
+                "source":{"reference":reference},"dist":{"reference":reference}})
+        };
+        for reference in [json!(""), Value::Null, json!("abc123")] {
+            let package = package(&reference);
+            let observation = json!({
+                "inventory":{"locked":[package],"lockedDev":[],"installed":[package]},
+                "expected":{"available":false,"cloud":false,"items":[]},
+                "setup":"All modules are up to date.","exit":0,"cache":[]
+            });
+            write_file(project.path(), "observation.json", observation.to_string());
+            let reply = server.json(TOOL, json!({"mode":"verify"}));
+            let findings = reply["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["reasonId"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                findings,
+                [
+                    "packages_match",
+                    "no_cloud_patches",
+                    "validators_current",
+                    "no_invalidations"
+                ],
+                "{reference}: {reply}"
+            );
+            assert_eq!(reply["complete"], true);
+        }
+        let installed = package(&Value::Null);
+        let mut locked = installed.clone();
+        locked["dist"]["reference"] = json!("");
+        write_file(
+            project.path(),
+            "observation.json",
+            json!({
+                "inventory":{"locked":[locked],"lockedDev":[],"installed":[installed]}
+            })
+            .to_string(),
+        );
+        let reply = server.json(
+            TOOL,
+            json!({"mode":"verify","checkIds":["composer_install"]}),
+        );
+        assert_eq!(reply["findings"][0]["reasonId"], "package_mismatch");
+    }
+
+    #[test]
     fn unknown_package_patch_and_cache_observations_do_not_emit_corrective_commands() {
         let project = TempDir::new().unwrap();
         let state = TempDir::new().unwrap();
@@ -2754,6 +2821,26 @@ exec /bin/sleep 10
                 "composer_install",
                 json!({"inventory":{"locked":[package,package],"lockedDev":[],"installed":[]}}),
                 "inventory_ambiguous",
+            ),
+            (
+                "composer_install",
+                json!({"inventory":{"locked":[{"name":"","version":"1.0"}],"lockedDev":[],"installed":[]}}),
+                "invalid_probe_output",
+            ),
+            (
+                "composer_install",
+                json!({"inventory":{"locked":[{"name":"acme/pkg","version":""}],"lockedDev":[],"installed":[]}}),
+                "invalid_probe_output",
+            ),
+            (
+                "composer_install",
+                json!({"inventory":{"locked":[{"name":"acme/pkg","version":"1.0","dist":{"reference":"a\nb"}}],"lockedDev":[],"installed":[]}}),
+                "invalid_probe_output",
+            ),
+            (
+                "composer_install",
+                json!({"inventory":{"locked":[{"name":"acme/pkg","version":"1.0","source":{"reference":"a".repeat(257)}}],"lockedDev":[],"installed":[]}}),
+                "invalid_probe_output",
             ),
             (
                 "ece_patches",
