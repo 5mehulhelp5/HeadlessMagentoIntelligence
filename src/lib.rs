@@ -3,6 +3,8 @@ mod diagnostics;
 mod discovery;
 mod index;
 mod inspect;
+mod magerun;
+
 mod project;
 mod protocol;
 mod skills;
