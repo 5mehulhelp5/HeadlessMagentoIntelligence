@@ -1709,7 +1709,7 @@ fn stdio_configures_nested_checkout_and_observes_saved_changes() {
     let unported = server.json(
         "magento_inspect",
         json!({
-            "mode":"query","queryType":"ui_component","parametersJson":"{\"format\":\"json\"}"
+            "mode":"query","queryType":"ui_template","parametersJson":"{\"format\":\"json\"}"
         }),
     );
     assert_eq!(unported["status"], "unavailable");
@@ -5628,5 +5628,396 @@ mod layout {
         let result = query(&mut server, "repeated", json!({"limit":100}));
         assert_eq!(result["total"], 63);
         assert_eq!(result["complete"], true);
+    }
+}
+
+mod ui_component {
+    use super::*;
+
+    const CATALOG: &str = "src/vendor/magento/module-catalog";
+    const COMPONENT: &str =
+        "src/vendor/magento/module-catalog/view/frontend/ui_component/recently_viewed.xml";
+    const SECOND: &str =
+        "src/vendor/magento/module-catalog/view/frontend/ui_component/recently_viewed_2.xml";
+
+    fn tool(server: &mut Mcp, params: Value) -> String {
+        server.call(
+            "magento_inspect",
+            json!({
+                "mode":"query","queryType":"ui-components","parametersJson":params.to_string()
+            }),
+        )
+    }
+
+    fn query(server: &mut Mcp, name: &str, options: Value) -> Value {
+        let mut params = json!({"name":name,"format":"json"});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        serde_json::from_str(&tool(server, params)).unwrap()
+    }
+
+    fn start(project: &TempDir, state: &TempDir) -> Mcp {
+        let mut server = Mcp::start(project.path(), state.path());
+        server.initialize();
+        assert_eq!(server.configure()["status"], "ok");
+        server
+    }
+
+    #[test]
+    fn replays_the_recently_viewed_text_and_json_contract() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, CATALOG, "Magento_Catalog");
+        let body = r#"<listing xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="urn:magento:module:Magento_Ui:etc/ui_configuration.xsd"><dataSource name="products"/></listing>"#;
+        write_file(root, COMPONENT, body);
+        write_file(root, SECOND, body);
+        let mut server = start(&project, &state);
+        assert!(
+            server
+                .call("magento_inspect", json!({"mode":"help"}))
+                .contains("- `ui_component`:")
+        );
+        assert!(
+            server
+                .call(
+                    "magento_inspect",
+                    json!({"mode":"detailed_schema","queryType":"ui"})
+                )
+                .contains("Required: name")
+        );
+        assert!(!state.path().join("index-v1").exists());
+
+        let reply = query(
+            &mut server,
+            "  RECENTLY_VIEWED  ",
+            json!({"module":"Magento_Catalog","area":"FRONTEND"}),
+        );
+        assert_eq!(
+            reply,
+            json!({
+                "schemaVersion":1,"queryType":"ui_component","query":"RECENTLY_VIEWED",
+                "scope":{"module":"Magento_Catalog","area":"frontend","path":null},
+                "status":"ok","total":2,"offset":0,"returned":2,"complete":true,"nextCursor":null,
+                "records":[
+                    {"kind":"ui_component","key":"recently_viewed","name":"recently_viewed","path":COMPONENT,
+                        "line":null,"module":"Magento_Catalog","area":"frontend","rootTag":"listing"},
+                    {"kind":"ui_component","key":"recently_viewed_2","name":"recently_viewed_2","path":SECOND,
+                        "line":null,"module":"Magento_Catalog","area":"frontend","rootTag":"listing"}
+                ]
+            })
+        );
+        assert_eq!(
+            tool(&mut server, json!({"name":"recently_viewed_2"})),
+            format!(
+                "Found 1 UI component match(es) for \"recently_viewed_2\".\n\nrecently_viewed_2\nfile: {SECOND}\nrootTag: listing"
+            )
+        );
+        assert_eq!(
+            tool(&mut server, json!({"name":"missing"})),
+            "No UI components matched \"missing\"."
+        );
+        assert_eq!(
+            query(
+                &mut server,
+                "VIEWED",
+                json!({"path":"./src//vendor/magento/module-catalog"})
+            )["total"],
+            2
+        );
+    }
+
+    #[test]
+    fn returns_module_and_theme_candidates_including_registered_composer_themes() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, CATALOG, "Magento_Catalog");
+        write_module(root, "src", "Acme_Root");
+        write_file(root, COMPONENT, "<listing/>");
+        let local =
+            "src/app/design/frontend/Acme/shop/Magento_Catalog/ui_component/recently_viewed.xml";
+        let composer_theme = "src/deps/hyva-themes/magento2-default-theme";
+        let installed =
+            format!("{composer_theme}/Magento_Catalog/ui_component/recently_viewed.xml");
+        write_file(
+            root,
+            "src/composer.json",
+            r#"{"config":{"vendor-dir":"deps"}}"#,
+        );
+        write_file(
+            root,
+            &format!("{composer_theme}/composer.json"),
+            r#"{"type":"magento2-theme"}"#,
+        );
+        write_file(
+            root,
+            &format!("{composer_theme}/registration.php"),
+            r#"<?php
+            use Magento\Framework\Component\ComponentRegistrar;
+            ComponentRegistrar::register(ComponentRegistrar::THEME, 'frontend/Hyva/default', __DIR__);
+        "#,
+        );
+        write_file(root, &installed, r#"<ui:form xmlns:ui="urn:acme:ui"/>"#);
+        write_file(root, local, "<form/>");
+        let module_path = "src/app/code/Acme/Catalog";
+        write_module(root, module_path, "Magento_Catalog");
+        let deployed = format!("{module_path}/view/frontend/ui_component/recently_viewed.xml");
+        write_file(root, &deployed, "<listing/>");
+        let root_component = "src/view/base/ui_component/recently_viewed.xml";
+        write_file(root, root_component, "<container/>");
+        write_file(
+            root,
+            &format!("{module_path}/view/adminhtml/ui_component/recently_viewed.xml"),
+            "<form/>",
+        );
+        write_file(
+            root,
+            &format!("{module_path}/view/frontend/ui_component/nested/recently_viewed.xml"),
+            "<listing/>",
+        );
+        write_file(
+            root,
+            &format!("{module_path}/view/frontend/ui_component/recently_viewed.html"),
+            "<listing/>",
+        );
+        write_file(
+            root,
+            &format!("{module_path}/view/frontend/layout/recently_viewed.xml"),
+            "<page/>",
+        );
+        let mut server = start(&project, &state);
+        // The configured vendor directory supersedes the conventional vendor path.
+        let all = query(&mut server, "recently_viewed", json!({}));
+        assert_eq!(all["total"], 5, "{all}");
+        let filtered = query(
+            &mut server,
+            "recently_viewed",
+            json!({"module":"Magento_Catalog","area":"frontend"}),
+        );
+        assert_eq!(filtered["status"], "ok");
+        assert_eq!(filtered["total"], 3);
+        assert_eq!(filtered["records"][0]["path"], deployed);
+        assert_eq!(filtered["records"][1]["path"], local);
+        assert_eq!(filtered["records"][2]["path"], installed);
+        assert_eq!(filtered["records"][2]["rootTag"], "ui:form");
+        let base = query(
+            &mut server,
+            "recently_viewed",
+            json!({"area":"base","module":"Acme_Root"}),
+        );
+        assert_eq!(base["records"][0]["path"], root_component);
+        assert_eq!(base["records"][0]["rootTag"], "container");
+
+        write_file(
+            root,
+            &format!("{composer_theme}/registration.php"),
+            r#"<?php
+            use Magento\Framework\Component\ComponentRegistrar;
+            ComponentRegistrar::register(ComponentRegistrar::THEME, 'adminhtml/Hyva/default', __DIR__);
+        "#,
+        );
+        let updated = await_reply(
+            || {
+                query(
+                    &mut server,
+                    "recently_viewed",
+                    json!({"module":"Magento_Catalog","area":"adminhtml","path":installed}),
+                )
+            },
+            |reply| reply["total"] == 1,
+        );
+        assert_eq!(updated["records"][0]["rootTag"], "ui:form");
+        assert_eq!(
+            query(
+                &mut server,
+                "recently_viewed",
+                json!({"module":"Magento_Catalog","area":"frontend"})
+            )["total"],
+            2
+        );
+    }
+
+    #[test]
+    fn component_pages_follow_edits_moves_and_xml_failures() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        let metadata = write_module(root, CATALOG, "Magento_Catalog");
+        let first = write_file(root, COMPONENT, "<listing/>");
+        let second = write_file(root, SECOND, "<listing/>");
+        let mut server = start(&project, &state);
+        let scope = || json!({"module":"Magento_Catalog","limit":1});
+        let page = query(&mut server, "viewed", scope());
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["complete"], false);
+        let cursor = page["nextCursor"].clone();
+        let next = query(
+            &mut server,
+            "viewed",
+            json!({"module":"Magento_Catalog","cursor":cursor}),
+        );
+        assert_eq!(next["offset"], 1);
+        assert_eq!(next["complete"], true);
+        assert_eq!(next["records"][0]["path"], SECOND);
+        assert_eq!(
+            query(
+                &mut server,
+                "viewed",
+                json!({"cursor":cursor,"area":"base"})
+            )["status"],
+            "stale_cursor"
+        );
+        for options in [
+            json!({"cursor":"abc"}),
+            json!({"effectiveArea":"global"}),
+            json!({"path":"../src"}),
+            json!({"limit":0}),
+        ] {
+            assert_eq!(
+                query(&mut server, "viewed", options)["status"],
+                "invalid_request"
+            );
+        }
+        assert_eq!(
+            query(&mut server, "", json!({}))["status"],
+            "invalid_request"
+        );
+        assert!(tool(&mut server, json!({"name":"viewed","area":"base"})).contains("require"));
+
+        fs::write(&second, "<form/>").unwrap();
+        let changed = await_reply(
+            || {
+                query(
+                    &mut server,
+                    "viewed",
+                    json!({"module":"Magento_Catalog","cursor":cursor}),
+                )
+            },
+            |reply| reply["status"] == "stale_cursor",
+        );
+        assert_eq!(changed["complete"], false);
+        assert_eq!(
+            query(&mut server, "recently_viewed_2", json!({}))["records"][0]["rootTag"],
+            "form"
+        );
+        fs::write(&first, "<listing><settings></listing>").unwrap();
+        let partial = await_reply(
+            || query(&mut server, "viewed", json!({})),
+            |reply| reply["status"] == "partial",
+        );
+        assert_eq!(partial["incompleteSources"], json!([COMPONENT]));
+        assert_eq!(partial["total"], 2);
+        assert_eq!(partial["complete"], false);
+        assert_eq!(partial["records"][0]["rootTag"], "-");
+        assert_eq!(
+            query(&mut server, "recently_viewed_2", json!({}))["status"],
+            "ok"
+        );
+        assert_eq!(
+            query(&mut server, "viewed", json!({"path":SECOND}))["status"],
+            "ok"
+        );
+        fs::remove_file(first).unwrap();
+
+        let moved_to = root.join(format!(
+            "{CATALOG}/view/adminhtml/ui_component/renamed_grid.xml"
+        ));
+        fs::create_dir_all(moved_to.parent().unwrap()).unwrap();
+        fs::rename(second, &moved_to).unwrap();
+        fs::write(
+            metadata,
+            "<config><module name=\"Magento_NewCatalog\"/></config>",
+        )
+        .unwrap();
+        let renamed = await_reply(
+            || {
+                query(
+                    &mut server,
+                    "renamed_grid",
+                    json!({"module":"Magento_NewCatalog","area":"adminhtml"}),
+                )
+            },
+            |reply| reply["total"] == 1,
+        );
+        assert_eq!(renamed["records"][0]["rootTag"], "form");
+        assert_eq!(
+            query(&mut server, "viewed", json!({}))["status"],
+            "no_matches"
+        );
+        drop(server);
+        let mut reopened = start(&project, &state);
+        assert_eq!(
+            query(
+                &mut reopened,
+                "renamed_grid",
+                json!({"module":"Magento_NewCatalog","area":"adminhtml"})
+            ),
+            renamed
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn components_confine_sources_and_cap_text_results() {
+        use std::os::unix::fs::symlink;
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let external = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, CATALOG, "Magento_Catalog");
+        let dir = format!("{CATALOG}/view/adminhtml/ui_component");
+        for i in 0..21 {
+            write_file(root, &format!("{dir}/acme_grid_{i:02}.xml"), "<listing/>");
+        }
+        let outside = write_file(external.path(), "grid.xml", "<form/>");
+        let cache = write_file(root, "src/var/cache/grid.xml", "<form/>");
+        symlink(outside, root.join(format!("{dir}/acme_grid_outside.xml"))).unwrap();
+        symlink(cache, root.join(format!("{dir}/acme_grid_cache.xml"))).unwrap();
+        let mut server = start(&project, &state);
+        let text = tool(&mut server, json!({"name":"acme_grid"}));
+        assert!(text.starts_with("Found 21 UI component match(es)"));
+        assert!(text.contains("More results exist."));
+        assert_eq!(text.matches("rootTag: listing").count(), 20);
+        let json = query(&mut server, "acme_grid", json!({"limit":100}));
+        assert_eq!(json["total"], 21);
+        assert_eq!(json["complete"], true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_component_directories_report_partial_coverage_for_scoped_descendants() {
+        use std::os::unix::fs::symlink;
+
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, CATALOG, "Magento_Catalog");
+        write_file(root, COMPONENT, "<listing/>");
+        let broken = format!("{CATALOG}/view/adminhtml/ui_component");
+        let plain_file = write_file(root, "regular-file", "An invalid directory target");
+        fs::create_dir_all(root.join(&broken).parent().unwrap()).unwrap();
+        symlink(plain_file.join("child"), root.join(&broken)).unwrap();
+        let mut server = start(&project, &state);
+        let result = query(
+            &mut server,
+            "acme_grid",
+            json!({
+                "area":"adminhtml","module":"Magento_Catalog","path":format!("{broken}/acme_grid.xml")
+            }),
+        );
+        assert_eq!(result["status"], "partial", "{result}");
+        assert_eq!(result["complete"], false);
+        assert_eq!(result["incompleteSources"], json!([broken]));
+        assert_eq!(
+            tool(&mut server, json!({"name":"acme_grid"})),
+            "Some UI component definitions could not be read."
+        );
+        assert_eq!(
+            query(&mut server, "viewed", json!({"area":"frontend"}))["status"],
+            "ok"
+        );
     }
 }

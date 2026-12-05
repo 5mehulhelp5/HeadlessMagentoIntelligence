@@ -25,6 +25,7 @@ mod di;
 mod layout;
 mod observers;
 mod refresh;
+mod ui_component;
 
 use self::refresh::Refresh;
 
@@ -238,6 +239,7 @@ impl Index {
         dependencies::create_tables(&connection)?;
         di::create_tables(&connection)?;
         layout::create_tables(&connection)?;
+        ui_component::create_tables(&connection)?;
         observers::create_tables(&connection)?;
         Ok(Self {
             project,
@@ -339,7 +341,7 @@ impl Index {
             discovery::module_roots(&self.project, &self.magento, &scope.exclusions, &vendor)?;
         let inventory =
             discovery::modules(&self.project, &self.magento, &scope.exclusions, &roots)?;
-        let Some(layouts) = crate::layout::sources::discover(
+        let Some(views) = crate::view_sources::discover(
             &self.project,
             &self.magento,
             &scope.exclusions,
@@ -419,7 +421,10 @@ impl Index {
             return Ok(None);
         }
         dependencies.finish()?;
-        if !layout::reconcile(&tx, layouts, || started.elapsed() >= timeout)? {
+        let expired = || started.elapsed() >= timeout;
+        if !layout::reconcile(&tx, views.layouts, expired)?
+            || !ui_component::reconcile(&tx, views.components, expired)?
+        {
             return Ok(None);
         }
         if !di::reconcile(
@@ -480,8 +485,18 @@ impl Index {
     pub(crate) fn layout_entities(
         &self,
         key: &str,
-    ) -> Result<(Vec<crate::layout::Record>, Vec<crate::layout::Source>)> {
+    ) -> Result<(Vec<crate::layout::Record>, Vec<crate::view_sources::Source>)> {
         layout::query(&self.connection, key)
+    }
+
+    pub(crate) fn ui_components(
+        &self,
+        key: &str,
+    ) -> Result<(
+        Vec<crate::ui_component::Component>,
+        Vec<crate::ui_component::IncompleteSource>,
+    )> {
+        ui_component::query(&self.connection, key)
     }
 
     /// Read matching declarations from the current committed snapshot.

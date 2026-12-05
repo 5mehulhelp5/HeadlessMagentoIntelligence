@@ -3,10 +3,10 @@ use std::{collections::HashSet, fmt::Write};
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::discovery::{XmlLines, parse_xml};
-
-mod registration;
-pub(crate) mod sources;
+use crate::{
+    discovery::{XmlLines, parse_xml},
+    view_sources::Source,
+};
 
 pub(crate) const NAME: &str = "layout_entities";
 pub(crate) const INCOMPLETE: &str = "Some layout declarations could not be read.";
@@ -108,12 +108,6 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Vec<Entity>> {
         });
     }
     Ok(entities)
-}
-
-pub(crate) struct Source {
-    pub path: String,
-    pub area: Option<String>,
-    pub module: Option<String>,
 }
 
 pub(crate) struct Record {

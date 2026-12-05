@@ -13,7 +13,7 @@ use crate::{
     exclusions::Scope,
 };
 
-use super::registration;
+mod registration;
 
 const AREAS: [&str; 3] = ["base", "frontend", "adminhtml"];
 const LAYOUT_DIRS: [&str; 2] = ["layout", "page_layout"];
@@ -27,10 +27,28 @@ pub(crate) struct Location {
     pub override_origin: Option<String>,
 }
 
+pub(crate) struct Source {
+    pub path: String,
+    pub area: Option<String>,
+    pub module: Option<String>,
+}
+
 pub(crate) struct File {
     pub target: Option<PathBuf>,
-    pub handle: Option<String>,
+    pub name: Option<String>,
     pub location: Location,
+}
+
+#[derive(Default)]
+pub(crate) struct Inventory {
+    pub layouts: BTreeMap<String, File>,
+    pub components: BTreeMap<String, File>,
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Layout,
+    Component,
 }
 
 pub(crate) fn discover(
@@ -41,14 +59,14 @@ pub(crate) fn discover(
     vendor: &Path,
     started: Instant,
     timeout: Duration,
-) -> Result<Option<BTreeMap<String, File>>> {
+) -> Result<Option<Inventory>> {
     let mut scan = Scan {
         project,
         magento,
         scope,
         started,
         timeout,
-        files: BTreeMap::new(),
+        inventory: Inventory::default(),
     };
     for root in roots.keys() {
         if scan.expired() {
@@ -58,13 +76,13 @@ pub(crate) fn discover(
             module_file: Some(relative(project, &root.join("etc/module.xml"))?),
             ..Location::default()
         };
-        for directory in scan.entries(&root.join("view"), &location, true)? {
+        for directory in scan.entries(&root.join("view"), &location, true, None)? {
             if let Some(area) = AREAS.into_iter().find(|area| directory.ends_with(area)) {
                 let location = Location {
                     area: Some(area),
                     ..location.clone()
                 };
-                scan.layouts(&directory, &location)?;
+                scan.views(&directory, &location)?;
             }
         }
         if root.starts_with(vendor) {
@@ -81,13 +99,13 @@ pub(crate) fn discover(
             area: Some(area),
             ..Location::default()
         };
-        for vendor in scan.entries(&design, &location, true)? {
-            for theme in scan.entries(&vendor, &location, true)? {
+        for vendor in scan.entries(&design, &location, true, None)? {
+            for theme in scan.entries(&vendor, &location, true, None)? {
                 scan.theme(&theme, Some(area))?;
             }
         }
     }
-    Ok((!scan.expired()).then_some(scan.files))
+    Ok((!scan.expired()).then_some(scan.inventory))
 }
 
 struct Scan<'a> {
@@ -96,7 +114,7 @@ struct Scan<'a> {
     scope: &'a Scope,
     started: Instant,
     timeout: Duration,
-    files: BTreeMap<String, File>,
+    inventory: Inventory,
 }
 
 impl Scan<'_> {
@@ -141,8 +159,8 @@ impl Scan<'_> {
             theme: Some(relative(self.project, root)?),
             ..Location::default()
         };
-        self.layouts(root, &location)?;
-        for module in self.entries(root, &location, true)? {
+        self.views(root, &location)?;
+        for module in self.entries(root, &location, true, None)? {
             if let Some(name) = module
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -152,32 +170,33 @@ impl Scan<'_> {
                     module_hint: Some(name.to_owned()),
                     ..location.clone()
                 };
-                self.layouts(&module, &location)?;
+                self.views(&module, &location)?;
             }
         }
         Ok(())
     }
 
-    fn layouts(&mut self, root: &Path, location: &Location) -> Result<()> {
+    fn views(&mut self, root: &Path, location: &Location) -> Result<()> {
+        self.files(&root.join("ui_component"), location, Kind::Component)?;
         for dir in LAYOUT_DIRS {
             let dir = root.join(dir);
-            self.files(&dir, location)?;
+            self.files(&dir, location, Kind::Layout)?;
             if location.theme.is_some() {
                 let overrides = dir.join("override");
                 let base = Location {
                     override_origin: Some("base".into()),
                     ..location.clone()
                 };
-                self.files(&overrides.join("base"), &base)?;
+                self.files(&overrides.join("base"), &base, Kind::Layout)?;
                 let parents = overrides.join("theme");
-                for vendor in self.entries(&parents, location, true)? {
-                    for theme in self.entries(&vendor, location, true)? {
+                for vendor in self.entries(&parents, location, true, Some(Kind::Layout))? {
+                    for theme in self.entries(&vendor, location, true, Some(Kind::Layout))? {
                         let origin = relative(&parents, &theme)?;
                         let parent = Location {
                             override_origin: Some(format!("theme/{origin}")),
                             ..location.clone()
                         };
-                        self.files(&theme, &parent)?;
+                        self.files(&theme, &parent, Kind::Layout)?;
                     }
                 }
             }
@@ -190,6 +209,7 @@ impl Scan<'_> {
         directory: &Path,
         location: &Location,
         directories: bool,
+        kind: Option<Kind>,
     ) -> Result<Vec<PathBuf>> {
         let mut paths = Vec::new();
         if self.expired() {
@@ -216,17 +236,17 @@ impl Scan<'_> {
                                 paths.push(directory.join(name));
                             }
                         }
-                        Err(_) => self.record(directory, None, None, location)?,
+                        Err(_) => self.unreadable_directory(directory, location, kind)?,
                     }
                 }
             }
-            Err(_) => self.record(directory, None, None, location)?,
+            Err(_) => self.unreadable_directory(directory, location, kind)?,
         }
         Ok(paths)
     }
 
-    fn files(&mut self, directory: &Path, location: &Location) -> Result<()> {
-        for path in self.entries(directory, location, false)? {
+    fn files(&mut self, directory: &Path, location: &Location, kind: Kind) -> Result<()> {
+        for path in self.entries(directory, location, false, Some(kind))? {
             if self.expired() {
                 break;
             }
@@ -236,16 +256,16 @@ impl Scan<'_> {
             {
                 continue;
             }
-            let handle = path
+            let name = path
                 .file_stem()
                 .and_then(|name| name.to_str())
                 .map(str::to_owned);
             match self.target(&path) {
                 Ok(Some(target)) if target.is_file() => {
-                    self.record(&path, Some(target), handle, location)?
+                    self.record(kind, &path, Some(target), name, location)?
                 }
                 Ok(_) => {}
-                Err(_) => self.record(&path, None, handle, location)?,
+                Err(_) => self.record(kind, &path, None, name, location)?,
             }
         }
         Ok(())
@@ -253,21 +273,41 @@ impl Scan<'_> {
 
     fn record(
         &mut self,
+        kind: Kind,
         path: &Path,
         target: Option<PathBuf>,
-        handle: Option<String>,
+        name: Option<String>,
         location: &Location,
     ) -> Result<()> {
         let path = relative(self.project, path)?;
-        self.files.insert(
+        let files = match kind {
+            Kind::Layout => &mut self.inventory.layouts,
+            Kind::Component => &mut self.inventory.components,
+        };
+        files.insert(
             path,
             File {
                 target,
-                handle,
+                name,
                 location: location.clone(),
             },
         );
         Ok(())
+    }
+
+    fn unreadable_directory(
+        &mut self,
+        directory: &Path,
+        location: &Location,
+        kind: Option<Kind>,
+    ) -> Result<()> {
+        match kind {
+            Some(kind) => self.record(kind, directory, None, None, location),
+            None => {
+                self.record(Kind::Layout, directory, None, None, location)?;
+                self.record(Kind::Component, directory, None, None, location)
+            }
+        }
     }
 }
 

@@ -16,6 +16,8 @@ mod probe;
 mod project;
 mod protocol;
 mod skills;
+mod ui_component;
+mod view_sources;
 
 pub use index::{Index, ModuleMatch};
 pub use project::Project;

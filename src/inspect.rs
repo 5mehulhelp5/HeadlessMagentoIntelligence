@@ -14,6 +14,8 @@ use crate::{
     index::{Index, ModuleMatch},
     layout, observers,
     project::{Project, Settings},
+    ui_component,
+    view_sources::Source as ViewSource,
 };
 
 const DEFAULT_LIMIT: usize = 20;
@@ -38,6 +40,7 @@ Queries:
 - `di_config`: Find di.xml declarations related to a PHP FQN or virtual type.
 - `observers_for_event`: Find observer declarations by full or partial Magento event name and resolve area overrides.
 - `layout_entities`: Find layout handles, block names, and container names.
+- `ui_component`: Find UI component XML definitions by component file name.
 
 Next: call mode `detailed_schema` with one queryType before querying."#;
 
@@ -73,6 +76,7 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
                 di::NAME => di::SCHEMA.into(),
                 observers::NAME => observers::SCHEMA.into(),
                 layout::NAME => layout::SCHEMA.into(),
+                ui_component::NAME => ui_component::SCHEMA.into(),
                 _ => unsupported(&kind).1,
             };
         }
@@ -92,7 +96,10 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
     if kind == dependencies::NAME {
         return inspect_dependencies(project, &parameters);
     }
-    if matches!(kind.as_str(), observers::NAME | di::NAME | layout::NAME) {
+    if matches!(
+        kind.as_str(),
+        observers::NAME | di::NAME | layout::NAME | ui_component::NAME
+    ) {
         return inspect_source(project, &parameters, &format, &kind);
     }
     if kind != QUERY_TYPE {
@@ -183,7 +190,7 @@ fn inspect_source(project: &mut Project, parameters: &Value, format: &str, kind:
     let structured = format == "json";
     let parameter = match kind {
         di::NAME => "className",
-        layout::NAME => "name",
+        layout::NAME | ui_component::NAME => "name",
         _ => "eventName",
     };
     let query = parameter_text(parameters, parameter).unwrap_or_default();
@@ -231,6 +238,7 @@ fn inspect_source(project: &mut Project, parameters: &Value, format: &str, kind:
     match kind {
         di::NAME => render_di(index, &query, &options, structured, &identity),
         layout::NAME => render_layout(index, &query, &options, structured, &identity),
+        ui_component::NAME => render_ui_components(index, &query, &options, structured, &identity),
         _ => render_observers(index, &query, &options, structured, &identity),
     }
 }
@@ -409,13 +417,7 @@ fn render_layout(
             );
         }
     };
-    records.retain(|row| {
-        options.matches_source(
-            &row.source.path,
-            Some(row.source.area.as_deref().unwrap_or_default()),
-            row.source.module.as_deref(),
-        )
-    });
+    records.retain(|row| options.matches_view_source(&row.source));
     let incomplete: Vec<_> = incomplete
         .iter()
         .filter(|source| {
@@ -443,6 +445,58 @@ fn render_layout(
         key: &key,
     }
     .render(options, identity, &records, &incomplete, layout::INCOMPLETE)
+}
+
+fn render_ui_components(
+    index: &Index,
+    query: &str,
+    options: &Options,
+    structured: bool,
+    identity: &(PathBuf, PathBuf),
+) -> String {
+    let kind = ui_component::NAME;
+    let key = query.to_lowercase();
+    let (mut records, incomplete) = match index.ui_components(&key) {
+        Ok(result) => result,
+        Err(error) => {
+            return respond_error(
+                structured,
+                kind,
+                query,
+                Some(options),
+                "unavailable",
+                &error.to_string(),
+            );
+        }
+    };
+    records.retain(|row| options.matches_view_source(&row.source));
+    let incomplete: Vec<_> = incomplete
+        .iter()
+        .filter(|item| options.matches_unreadable_view_source(&item.source, item.directory))
+        .map(|item| item.source.path.as_str())
+        .collect();
+    if !structured {
+        return ui_component::render_text(
+            query,
+            &records,
+            !incomplete.is_empty(),
+            DEFAULT_LIMIT,
+            TEXT_TRUNCATED_HINT,
+        );
+    }
+    let records: Vec<_> = records.iter().map(ui_component::Component::json).collect();
+    DeclarationQuery {
+        kind,
+        query,
+        key: &key,
+    }
+    .render(
+        options,
+        identity,
+        &records,
+        &incomplete,
+        ui_component::INCOMPLETE,
+    )
 }
 
 struct DeclarationQuery<'a> {
@@ -542,7 +596,7 @@ fn normalize_type(raw: &str) -> String {
         "plugins" | "plugin_method" => "plugins_for_method".into(),
         "observers" | "event_observers" => observers::NAME.into(),
         "layout" => layout::NAME.into(),
-        "ui" | "ui_components" => "ui_component".into(),
+        "ui" | "ui_components" => ui_component::NAME.into(),
         "acl" | "menu" => "acl_or_menu".into(),
         _ => kind,
     }
@@ -551,16 +605,16 @@ fn normalize_type(raw: &str) -> String {
 fn unsupported(kind: &str) -> (&'static str, String) {
     match kind {
         "" => ("invalid_request", MISSING_TYPE.into()),
-        "plugins_for_method" | "ui_component" | "ui_template" | "acl_or_menu" | "js_config" => (
+        "plugins_for_method" | "ui_template" | "acl_or_menu" | "js_config" => (
             "unavailable",
             format!(
-                "Query `{kind}` is unavailable in this host. Available queries: module, module_dependencies, di_config, observers_for_event, layout_entities."
+                "Query `{kind}` is unavailable in this host. Available queries: module, module_dependencies, di_config, observers_for_event, layout_entities, ui_component."
             ),
         ),
         _ => (
             "invalid_request",
             format!(
-                "Unknown queryType `{kind}`. Supported values: module, module_dependencies, di_config, observers_for_event, layout_entities. Call magento_inspect with mode `help` for the compact query catalog."
+                "Unknown queryType `{kind}`. Supported values: module, module_dependencies, di_config, observers_for_event, layout_entities, ui_component. Call magento_inspect with mode `help` for the compact query catalog."
             ),
         ),
     }
@@ -679,6 +733,32 @@ impl Options {
                         .strip_prefix(filter)
                         .is_some_and(|tail| tail.starts_with('/'))
             })
+    }
+
+    fn matches_view_source(&self, source: &ViewSource) -> bool {
+        self.matches_source(
+            &source.path,
+            Some(source.area.as_deref().unwrap_or_default()),
+            source.module.as_deref(),
+        )
+    }
+
+    fn matches_unreadable_view_source(&self, source: &ViewSource, directory: bool) -> bool {
+        if !directory {
+            return self.matches_view_source(source);
+        }
+        // An unreadable directory can conceal a narrower path or an owner we cannot determine.
+        let path = self
+            .path
+            .as_deref()
+            .filter(|filter| {
+                filter
+                    .strip_prefix(&source.path)
+                    .is_some_and(|tail| tail.starts_with('/'))
+            })
+            .unwrap_or(&source.path);
+        let module = source.module.as_deref().or(self.module.as_deref());
+        self.matches_source(path, source.area.as_deref(), module)
     }
 
     fn page(
