@@ -268,11 +268,12 @@ pub(crate) fn resolve<'a>(snapshot: &'a Snapshot, effective_area: Option<&str>) 
             .iter()
             .filter(|source| {
                 applicable(&source.path, source.area.as_deref(), area)
-                    && source
-                        .module
-                        .as_deref()
-                        .and_then(|module| order.as_ref()?.get(module))
-                        .is_none_or(|&(_, enabled)| enabled)
+                    && match (&order, source.module.as_deref()) {
+                        (Some(order), Some(module)) => {
+                            order.get(module).is_some_and(|&(_, enabled)| enabled)
+                        }
+                        _ => true,
+                    }
             })
             .collect(),
     }

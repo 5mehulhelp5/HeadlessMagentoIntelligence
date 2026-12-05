@@ -4563,7 +4563,7 @@ mod observers {
         let config = write_file(
             root,
             ORDER,
-            "<?php return ['modules'=>['Inspect_Base'=>1,'Inspect_Off'=>0]];",
+            "<?php return ['modules'=>['Inspect_Base'=>1]];",
         );
         let mut server = start(&project, &state);
         let options = json!({"effectiveArea":"frontend","module":"Inspect_Base"});
@@ -4584,6 +4584,22 @@ mod observers {
             |reply| reply["status"] == "partial",
         );
         assert_eq!(enabled["incompleteSources"], json!([broken]));
+        fs::write(
+            &config,
+            "<?php return ['modules'=>['Inspect_Base'=>1,'Inspect_Off'=>0]];",
+        )
+        .unwrap();
+        let disabled = await_reply(
+            || query(&mut server, "placed", options.clone()),
+            |reply| reply["status"] == "ok",
+        );
+        assert_eq!(disabled["complete"], true);
+        fs::remove_file(root.join(broken).with_file_name("module.xml")).unwrap();
+        let unknown_owner = await_reply(
+            || query(&mut server, "placed", options.clone()),
+            |reply| reply["status"] == "partial",
+        );
+        assert_eq!(unknown_owner["incompleteSources"], json!([broken]));
         fs::remove_file(config).unwrap();
         let unknown = await_reply(
             || query(&mut server, "placed", options.clone()),
