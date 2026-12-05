@@ -20,6 +20,7 @@ use crate::{
     exclusions::{PROTECTED, Policy, Scope, resolve_scope},
 };
 
+mod dependencies;
 mod refresh;
 
 use self::refresh::Refresh;
@@ -230,6 +231,7 @@ impl Index {
             id INTEGER PRIMARY KEY CHECK(id = 1), exclusion_policy TEXT NOT NULL
         );",
         )?;
+        dependencies::create_tables(&connection)?;
         Ok(Self {
             project,
             magento,
@@ -340,6 +342,8 @@ impl Index {
                 tx.execute("DELETE FROM source WHERE path = ?1", [path])?;
             }
         }
+        let mut dependencies =
+            dependencies::Writer::new(&tx, &self.project, &self.magento, &scope.exclusions);
         for (path, source) in inventory {
             if started.elapsed() >= timeout {
                 return Ok(None);
@@ -360,39 +364,40 @@ impl Index {
                 tx.execute("UPDATE source SET root=?2, etc=?3, view=?4, editable=?5
                             WHERE path=?1 AND (root IS NOT ?2 OR etc IS NOT ?3 OR view IS NOT ?4 OR editable IS NOT ?5)",
                     params![path, source.root, source.etc, source.view, source.editable])?;
-                continue;
-            }
-
-            let (status, declarations) = match &bytes {
-                Ok(bytes) => match discovery::declarations(bytes) {
-                    Ok(declarations) => ("ok", declarations),
-                    Err(_) => ("malformed", Vec::new()),
-                },
-                Err(_) => ("unreadable", Vec::new()),
-            };
-            tx.execute("DELETE FROM source WHERE path = ?1", [&path])?;
-            tx.execute(
-                "INSERT INTO source VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    path,
-                    source.root,
-                    source.etc,
-                    source.view,
-                    source.editable,
-                    fingerprint,
-                    status
-                ],
-            )?;
-            for (name, span) in declarations {
+            } else {
+                let (status, declarations) = match &bytes {
+                    Ok(bytes) => match discovery::declarations(bytes) {
+                        Ok(declarations) => ("ok", declarations),
+                        Err(_) => ("malformed", Vec::new()),
+                    },
+                    Err(_) => ("unreadable", Vec::new()),
+                };
+                tx.execute("DELETE FROM source WHERE path = ?1", [&path])?;
                 tx.execute(
-                    "INSERT INTO module VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![path, name, name.to_lowercase(), span.start, span.end],
+                    "INSERT INTO source VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        path,
+                        &source.root,
+                        source.etc,
+                        source.view,
+                        source.editable,
+                        fingerprint,
+                        status
+                    ],
                 )?;
+                for (name, span) in declarations {
+                    tx.execute(
+                        "INSERT INTO module VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![path, name, name.to_lowercase(), span.start, span.end],
+                    )?;
+                }
             }
+            dependencies.update(&path, &source.root, &bytes)?;
         }
         if started.elapsed() >= timeout {
             return Ok(None);
         }
+        dependencies.finish()?;
         let fingerprint = scope.exclusions.fingerprint(&self.policy)?;
         tx.execute(
             "INSERT INTO index_state (id, exclusion_policy) VALUES (1, ?1)
@@ -402,6 +407,13 @@ impl Index {
         )?;
         tx.commit()?;
         Ok(Some(fingerprint))
+    }
+
+    pub(crate) fn module_dependencies(
+        &self,
+        request: &crate::dependencies::Request<'_>,
+    ) -> Result<serde_json::Value> {
+        dependencies::query(&self.connection, request)
     }
 
     /// Read matching declarations from the current committed snapshot.

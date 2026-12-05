@@ -1,10 +1,18 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{discovery, exclusions, index::ModuleMatch, project::Project};
+use crate::{
+    dependencies, discovery, exclusions,
+    index::{Index, ModuleMatch},
+    project::{Project, Settings},
+};
 
 const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 100;
@@ -23,6 +31,7 @@ Use this as a three-step lookup flow to keep context small:
 
 Queries:
 - `module`: Find modules by exact or partial Magento module name.
+- `module_dependencies`: Inspect declared sequence ordering and Composer package requirements in either direction.
 
 Next: call mode `detailed_schema` with one queryType before querying."#;
 
@@ -52,10 +61,10 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
     {
         "help" => return HELP.into(),
         "schema" | "detailed_schema" => {
-            return if kind == QUERY_TYPE {
-                SCHEMA.into()
-            } else {
-                unsupported(&kind).1
+            return match kind.as_str() {
+                QUERY_TYPE => SCHEMA.into(),
+                dependencies::NAME => dependencies::SCHEMA.into(),
+                _ => unsupported(&kind).1,
             };
         }
         "query" => {}
@@ -71,59 +80,17 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
         .unwrap_or_else(|| "text".into())
         .to_lowercase();
     let structured = format == "json";
+    if kind == dependencies::NAME {
+        return inspect_dependencies(project, &parameters);
+    }
     if kind != QUERY_TYPE {
         let (status, message) = unsupported(&kind);
         return respond_error(structured, &kind, "", None, status, &message);
     }
 
-    let settings = match project.load() {
-        Ok(settings) => settings,
-        Err(error) => {
-            return respond_error(
-                structured,
-                &kind,
-                "",
-                None,
-                "unavailable",
-                &error.to_string(),
-            );
-        }
-    };
-    let root = match (settings.enabled, settings.magento_path.as_deref()) {
-        (false, _) => {
-            project.index = None;
-            return respond_error(
-                structured,
-                &kind,
-                "",
-                None,
-                "unavailable",
-                "Magento integration is disabled; use configure_magento_project.",
-            );
-        }
-        (true, None) => {
-            return respond_error(
-                structured,
-                &kind,
-                "",
-                None,
-                "unavailable",
-                "Magento root is not configured; use configure_magento_project.",
-            );
-        }
-        (true, Some(root)) => match discovery::resolve_root(&project.path, root) {
-            Ok(root) => root,
-            Err(_) => {
-                return respond_error(
-                    structured,
-                    &kind,
-                    "",
-                    None,
-                    "unavailable",
-                    "Configured Magento root is unavailable or outside this project; use configure_magento_project.",
-                );
-            }
-        },
+    let (settings, root) = match configured_project(project) {
+        Ok(configured) => configured,
+        Err(message) => return respond_error(structured, &kind, "", None, "unavailable", &message),
     };
 
     let name = parameter_text(&parameters, "moduleName").unwrap_or_default();
@@ -152,41 +119,12 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
     }
 
     let identity = (project.path.clone(), root.clone());
-    let index = match project.index(&root, exclusions::policy(&settings)) {
+    let index = match ready_index(project, &settings, &root) {
         Ok(index) => index,
-        Err(error) => {
-            let message = error.to_string();
-            let status = if message.starts_with("Magento state is busy") {
-                "indexing"
-            } else {
-                "unavailable"
-            };
+        Err((status, message)) => {
             return respond_error(structured, &kind, &name, Some(&options), status, &message);
         }
     };
-    match index.ensure_fresh(Duration::from_secs(5)) {
-        Ok(true) => {}
-        Ok(false) => {
-            return respond_error(
-                structured,
-                &kind,
-                &name,
-                Some(&options),
-                "indexing",
-                INDEXING,
-            );
-        }
-        Err(error) => {
-            return respond_error(
-                structured,
-                &kind,
-                &name,
-                Some(&options),
-                "unavailable",
-                &error.to_string(),
-            );
-        }
-    }
     let results = index
         .query(&name, options.path.as_deref())
         .and_then(|records| Ok((records, index.incomplete_sources(options.path.as_deref())?)));
@@ -210,6 +148,63 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
     }
 }
 
+fn inspect_dependencies(project: &mut Project, parameters: &Value) -> String {
+    let (settings, root) = match configured_project(project) {
+        Ok(configured) => configured,
+        Err(message) => return dependencies::error("unavailable", &message),
+    };
+    let request = match dependencies::Request::parse(parameters) {
+        Ok(request) => request,
+        Err(message) => return dependencies::error("invalid_request", message),
+    };
+    let index = match ready_index(project, &settings, &root) {
+        Ok(index) => index,
+        Err((status, message)) => return dependencies::error(status, &message),
+    };
+    match index.module_dependencies(&request) {
+        Ok(report) => report.to_string(),
+        Err(error) => dependencies::error("unavailable", &error.to_string()),
+    }
+}
+
+fn configured_project(project: &mut Project) -> Result<(Settings, PathBuf), String> {
+    let settings = project.load().map_err(|error| error.to_string())?;
+    if !settings.enabled {
+        project.index = None;
+        return Err("Magento integration is disabled; use configure_magento_project.".into());
+    }
+    let path = settings
+        .magento_path
+        .as_deref()
+        .ok_or("Magento root is not configured; use configure_magento_project.")?;
+    let root = discovery::resolve_root(&project.path, path)
+        .map_err(|_| "Configured Magento root is unavailable or outside this project; use configure_magento_project.")?;
+    Ok((settings, root))
+}
+
+fn ready_index<'a>(
+    project: &'a mut Project,
+    settings: &Settings,
+    root: &Path,
+) -> Result<&'a mut Index, (&'static str, String)> {
+    let index = project
+        .index(root, exclusions::policy(settings))
+        .map_err(|error| {
+            let message = error.to_string();
+            let status = if message.starts_with("Magento state is busy") {
+                "indexing"
+            } else {
+                "unavailable"
+            };
+            (status, message)
+        })?;
+    match index.ensure_fresh(Duration::from_secs(5)) {
+        Ok(true) => Ok(index),
+        Ok(false) => Err(("indexing", INDEXING.into())),
+        Err(error) => Err(("unavailable", error.to_string())),
+    }
+}
+
 fn normalize_type(raw: &str) -> String {
     let kind = raw.trim().to_lowercase().replace('-', "_");
     match kind.as_str() {
@@ -227,8 +222,7 @@ fn normalize_type(raw: &str) -> String {
 fn unsupported(kind: &str) -> (&'static str, String) {
     match kind {
         "" => ("invalid_request", MISSING_TYPE.into()),
-        "module_dependencies"
-        | "di_config"
+        "di_config"
         | "plugins_for_method"
         | "observers_for_event"
         | "layout_entities"
@@ -237,12 +231,14 @@ fn unsupported(kind: &str) -> (&'static str, String) {
         | "acl_or_menu"
         | "js_config" => (
             "unavailable",
-            format!("Query `{kind}` is unavailable in this host. Available queries: module."),
+            format!(
+                "Query `{kind}` is unavailable in this host. Available queries: module, module_dependencies."
+            ),
         ),
         _ => (
             "invalid_request",
             format!(
-                "Unknown queryType `{kind}`. Supported values: module. Call magento_inspect with mode `help` for the compact query catalog."
+                "Unknown queryType `{kind}`. Supported values: module, module_dependencies. Call magento_inspect with mode `help` for the compact query catalog."
             ),
         ),
     }
