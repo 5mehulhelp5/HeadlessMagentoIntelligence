@@ -80,12 +80,6 @@ pub(crate) fn parse_order(bytes: &[u8]) -> Option<ModuleOrder> {
     module_order::parse(std::str::from_utf8(bytes).ok()?)
 }
 
-pub(crate) fn is_area_name(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
-        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-}
-
 pub(crate) fn parse_events(bytes: &[u8]) -> Result<Vec<Event>> {
     let xml = std::str::from_utf8(bytes)?;
     let document = discovery::parse_xml(xml)?;

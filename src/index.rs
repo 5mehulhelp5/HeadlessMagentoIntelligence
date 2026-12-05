@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod dependencies;
+mod di;
 mod observers;
 mod refresh;
 
@@ -234,6 +235,7 @@ impl Index {
         );",
         )?;
         dependencies::create_tables(&connection)?;
+        di::create_tables(&connection)?;
         observers::create_tables(&connection)?;
         Ok(Self {
             project,
@@ -403,6 +405,17 @@ impl Index {
             return Ok(None);
         }
         dependencies.finish()?;
+        if !di::reconcile(
+            &tx,
+            &self.project,
+            &self.magento,
+            &scope.exclusions,
+            &roots,
+            started,
+            timeout,
+        )? {
+            return Ok(None);
+        }
         if !observers::reconcile(
             &tx,
             &self.project,
@@ -438,6 +451,13 @@ impl Index {
         effective: bool,
     ) -> Result<crate::observers::Snapshot> {
         observers::query(&self.connection, event, effective)
+    }
+
+    pub(crate) fn di_config(
+        &self,
+        key: &str,
+    ) -> Result<(Vec<crate::di::Record>, Vec<crate::di::Source>)> {
+        di::query(&self.connection, key)
     }
 
     /// Read matching declarations from the current committed snapshot.
