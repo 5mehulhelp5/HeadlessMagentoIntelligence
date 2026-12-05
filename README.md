@@ -34,7 +34,7 @@ Use `di_config` with `parametersJson: "{\"className\":\"Magento\\\\Catalog\\\\Mo
 
 Use `observers_for_event` with `parametersJson: "{\"eventName\":\"catalog_product_save_after\",\"effectiveArea\":\"frontend\",\"format\":\"json\"}"` to see which observer declarations apply in an area. Skip `effectiveArea` to list declarations. The query reads the module order from the literal array in `app/etc/config.php` and reports candidates with incomplete coverage when that order is unavailable.
 
-Use `layout_entities` with `parametersJson: "{\"name\":\"catalog_product_view\",\"area\":\"frontend\",\"format\":\"json\"}"` to find layout handles, block declarations, and container declarations. The index searches module and theme layout files, including overrides targeting base layouts and parent themes. Results describe declarations in each source file.
+Use `layout_entities` with `parametersJson: "{\"name\":\"catalog_product_view\",\"area\":\"frontend\",\"format\":\"json\"}"` to find layout handles, block declarations, and container declarations. The index searches module and theme layout files, including overrides targeting base layouts and parent themes. For Composer themes, a literal registration in `registration.php` supplies the area, with the package directory name as a fallback.
 
 Call `magento_skills` with `{"agentTarget":"agents"}` to check installed bundles, or with `{"mode":"install","skills":["magento-inspect"],"agentTarget":"agents"}` to install a selected bundle. The tool works before Magento setup and installs into the checkout's `.agents/skills/` folder for that target. The guides are based on Magento's `2026.3.7-alpha-2` release. [Bundled skill attribution](skills/COPYING.txt) · [OSL-3.0 license](skills/LICENSE.txt)
 

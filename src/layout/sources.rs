@@ -13,6 +13,8 @@ use crate::{
     exclusions::Scope,
 };
 
+use super::registration;
+
 const AREAS: [&str; 3] = ["base", "frontend", "adminhtml"];
 const LAYOUT_DIRS: [&str; 2] = ["layout", "page_layout"];
 
@@ -66,8 +68,9 @@ pub(crate) fn discover(
             }
         }
         if root.starts_with(vendor) {
-            let area = package_area(root);
-            if area.is_some() || scan.is_theme_package(root) {
+            let inferred = package_area(root);
+            if inferred.is_some() || scan.is_theme_package(root) {
+                let area = scan.registered_area(root).or(inferred);
                 scan.theme(root, area)?;
             }
         }
@@ -121,6 +124,15 @@ impl Scan<'_> {
             .and_then(|target| read_limited(&target, 256 * 1024).ok())
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .is_some_and(|manifest| manifest["type"] == "magento2-theme")
+    }
+
+    fn registered_area(&self, path: &Path) -> Option<&'static str> {
+        let target = self.target(&path.join("registration.php")).ok()??;
+        if !target.is_file() {
+            return None;
+        }
+        let source = read_limited(&target, 64 * 1024).ok()?;
+        registration::area(&source)
     }
 
     fn theme(&mut self, root: &Path, area: Option<&'static str>) -> Result<()> {

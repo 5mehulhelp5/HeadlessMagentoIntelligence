@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use crate::discovery::{XmlLines, parse_xml};
 
+mod registration;
 pub(crate) mod sources;
 
 pub(crate) const NAME: &str = "layout_entities";

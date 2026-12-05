@@ -10,6 +10,7 @@ mod layout;
 mod magerun;
 mod maintenance;
 mod observers;
+mod php;
 
 mod probe;
 mod project;

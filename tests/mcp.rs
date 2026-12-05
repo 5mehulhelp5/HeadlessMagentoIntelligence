@@ -5344,6 +5344,94 @@ mod layout {
     }
 
     #[test]
+    fn composer_theme_area_comes_from_literal_registration() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        let theme = "src/vendor/hyva-themes/magento2-default-theme";
+        let module = format!("{CATALOG}/view/frontend/layout/catalog_product_view.xml");
+        let theme_layout = format!("{theme}/Magento_Catalog/layout/catalog_product_view.xml");
+        write_module(root, CATALOG, "Magento_Catalog");
+        write_file(root, &module, "<page><body/></page>");
+        write_file(
+            root,
+            &format!("{theme}/composer.json"),
+            r#"{"type":"magento2-theme"}"#,
+        );
+        write_file(
+            root,
+            &theme_layout,
+            r#"<page><body><container name="product.detail.page.container"><block name="product.detail.page"/></container></body></page>"#,
+        );
+        let registration = write_file(
+            root,
+            &format!("{theme}/registration.php"),
+            r#"<?php
+            use Magento\Framework\Component\ComponentRegistrar;
+            ComponentRegistrar::register(ComponentRegistrar::THEME, 'frontend/Hyva/default', __DIR__);
+            "#,
+        );
+        let mut server = start(&project, &state);
+        assert_eq!(
+            query(&mut server, "catalog_product_view", json!({}))["total"],
+            2
+        );
+        let frontend = json!({"area":"frontend","module":"Magento_Catalog"});
+        let handles = query(&mut server, "catalog_product_view", frontend.clone());
+        assert_eq!(handles["status"], "ok");
+        assert_eq!(handles["complete"], true);
+        assert_eq!(handles["total"], 2, "{handles}");
+        assert!(
+            handles["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["path"] == theme_layout)
+        );
+        let entities = query(&mut server, "product.detail.page", frontend.clone());
+        assert_eq!(entities["status"], "ok");
+        assert_eq!(entities["complete"], true);
+        assert_eq!(entities["total"], 2);
+        for (row, kind) in entities["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(["block", "container"])
+        {
+            assert_eq!(row["kind"], kind);
+            assert_eq!(row["path"], theme_layout);
+            assert_eq!(row["area"], "frontend");
+        }
+
+        fs::write(
+            &registration,
+            r#"<?php
+            \Magento\Framework\Component\ComponentRegistrar::register(
+                \Magento\Framework\Component\ComponentRegistrar::THEME,
+                "adminhtml/Hyva/default",
+                __DIR__,
+            );
+            "#,
+        )
+        .unwrap();
+        let admin = await_reply(
+            || {
+                query(
+                    &mut server,
+                    "product.detail.page",
+                    json!({"area":"adminhtml"}),
+                )
+            },
+            |reply| reply["total"] == 2,
+        );
+        assert_eq!(admin["records"][0]["area"], "adminhtml");
+        assert_eq!(
+            query(&mut server, "product.detail.page", frontend)["status"],
+            "no_matches"
+        );
+    }
+
+    #[test]
     fn layout_pages_follow_edits_moves_and_xml_failures() {
         let project = TempDir::new().unwrap();
         let state = TempDir::new().unwrap();
