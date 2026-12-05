@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    fs, io,
+    io,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -10,7 +10,9 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    discovery::{MAX_SOURCE_BYTES, module_order_file, read_limited, relative, source_target},
+    discovery::{
+        MAX_SOURCE_BYTES, config_areas, module_order_file, read_limited, relative, source_target,
+    },
     exclusions::Scope,
     observers::{self, Declaration, EventOrigin, IncompleteSource, Record, Snapshot},
 };
@@ -130,36 +132,27 @@ impl Scan<'_> {
     }
 
     fn directory(&mut self, etc: &Path) -> Result<bool> {
-        let entries = match source_target(self.project, self.magento, etc, self.scope) {
-            Ok(Some(target)) if target.is_dir() => fs::read_dir(target),
-            Ok(_) => return Ok(true),
-            Err(error) => Err(error),
-        };
-        let entries = match entries {
-            Ok(entries) => entries,
+        let areas = match config_areas(self.project, self.magento, etc, self.scope) {
+            Ok(Some(areas)) => areas,
+            Ok(None) => return Ok(true),
             Err(error) => {
                 self.update(etc, etc, None, Err(error))?;
                 return Ok(true);
             }
         };
         self.file(&etc.join("events.xml"), etc, "global")?;
-        for entry in entries {
+        for area in areas {
             if self.expired() {
                 return Ok(false);
             }
-            let entry = match entry {
-                Ok(entry) => entry,
+            let area = match area {
+                Ok(area) => area,
                 Err(error) => {
                     self.update(etc, etc, None, Err(error))?;
                     break;
                 }
             };
-            let name = entry.file_name();
-            if let Some(area) = name.to_str().filter(|name| observers::is_area_name(name))
-                && !matches!(entry.file_type(), Ok(kind) if !kind.is_dir() && !kind.is_symlink())
-            {
-                self.file(&etc.join(area).join("events.xml"), etc, area)?;
-            }
+            self.file(&etc.join(&area).join("events.xml"), etc, &area)?;
         }
         Ok(true)
     }

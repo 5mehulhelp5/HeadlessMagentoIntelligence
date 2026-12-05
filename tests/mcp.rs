@@ -1709,7 +1709,7 @@ fn stdio_configures_nested_checkout_and_observes_saved_changes() {
     let unported = server.json(
         "magento_inspect",
         json!({
-            "mode":"query","queryType":"di_config","parametersJson":"{\"format\":\"json\"}"
+            "mode":"query","queryType":"layout_entities","parametersJson":"{\"format\":\"json\"}"
         }),
     );
     assert_eq!(unported["status"], "unavailable");
@@ -4742,5 +4742,364 @@ mod observers {
             tool(&mut server, json!({"eventName":"missing"})),
             "Some observer declarations could not be read."
         );
+    }
+}
+
+mod di {
+    use super::*;
+
+    const CATALOG: &str = "src/vendor/magento/module-catalog/etc/di.xml";
+    const TARGET: &str = "Acme\\Service\\Target";
+    const MODULE: &str = "src/app/code/Acme/Service";
+    const GLOBAL: &str = "src/app/code/Acme/Service/etc/di.xml";
+    const ADMIN: &str = "src/app/code/Acme/Service/etc/adminhtml/di.xml";
+    const PRIMARY: &str = "src/app/etc/di.xml";
+
+    fn tool(server: &mut Mcp, params: Value) -> String {
+        server.call(
+            "magento_inspect",
+            json!({
+                "mode":"query","queryType":"di-for-class","parametersJson":params.to_string()
+            }),
+        )
+    }
+
+    fn query(server: &mut Mcp, name: &str, options: Value) -> Value {
+        let mut params = json!({"className":name,"format":"json"});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        serde_json::from_str(&tool(server, params)).unwrap()
+    }
+
+    fn start(project: &TempDir, state: &TempDir) -> Mcp {
+        let mut server = Mcp::start(project.path(), state.path());
+        server.initialize();
+        assert_eq!(server.configure()["status"], "ok");
+        server
+    }
+
+    #[test]
+    fn replays_the_catalog_di_declarations_in_text_and_json() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        write_module(
+            project.path(),
+            "src/vendor/magento/module-catalog",
+            "Magento_Catalog",
+        );
+        let body = format!(
+            "<?xml version=\"1.0\"?>\n{}{}",
+            "\n".repeat(6),
+            r#"<config>
+    <type name="Magento\Theme\Block\Html\Topmenu">
+        <plugin name="catalogTopmenu" type="Magento\Catalog\Plugin\Block\Topmenu"/>
+    </type>
+</config>"#
+        );
+        write_file(project.path(), CATALOG, body);
+        let mut server = start(&project, &state);
+        assert!(
+            server
+                .call("magento_inspect", json!({"mode":"help"}))
+                .contains("- `di_config`:")
+        );
+        assert!(
+            server
+                .call(
+                    "magento_inspect",
+                    json!({"mode":"detailed_schema","queryType":"di"})
+                )
+                .contains("Required: className")
+        );
+        assert!(!state.path().join("index-v1").exists());
+
+        let class = r"Magento\Theme\Block\Html\Topmenu";
+        let plugin = r"Magento\Catalog\Plugin\Block\Topmenu";
+        let expected = json!({
+            "schemaVersion":1,"queryType":"di_config","query":class,
+            "scope":{"module":null,"area":null,"path":null},"status":"ok",
+            "total":2,"offset":0,"returned":2,"complete":true,"nextCursor":null,
+            "records":[
+                {"kind":"type","key":class,"path":CATALOG,"line":9,"module":"Magento_Catalog","area":"global","name":class,"arguments":[]},
+                {"kind":"plugin","key":class,"path":CATALOG,"line":10,"module":"Magento_Catalog","area":"global",
+                    "name":"catalogTopmenu","type":plugin,"sortOrder":0,"disabled":false}
+            ]
+        });
+        assert_eq!(query(&mut server, class, json!({})), expected);
+        assert_eq!(
+            tool(&mut server, json!({"className":format!("  \\{class}  ")})),
+            format!(
+                "DI configuration for \"{class}\"\n\ntype declarations\n{CATALOG} -> type name={class}\n\nplugin declarations\n{CATALOG} -> plugin name=catalogTopmenu type={plugin} sortOrder=0 disabled=false scope=global"
+            )
+        );
+        assert_eq!(
+            query(&mut server, "topmenu", json!({}))["status"],
+            "no_matches"
+        );
+        assert_eq!(
+            query(&mut server, plugin, json!({}))["status"],
+            "no_matches"
+        );
+    }
+
+    #[test]
+    fn returns_preference_roles_virtual_types_arguments_and_ordered_plugins() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, MODULE, "Acme_Service");
+        write_module(root, "src", "Acme_Root");
+        write_file(
+            root,
+            PRIMARY,
+            r#"<config><preference for="Acme\Service\Target" type="AppDefault"/></config>"#,
+        );
+        write_file(
+            root,
+            "src/etc/di.xml",
+            r#"<config><type name="Acme\Service\Target"/></config>"#,
+        );
+        write_file(root, ADMIN, r#"<config>
+    <type name="Acme\Service\Target"><plugin name="zeta" type="Zeta" sortOrder="10"/><plugin name="alpha" disabled="TRUE" sortOrder="-7"/></type>
+    <preference for="Acme\Service\Target" type="Acme\Service\Target"/>
+</config>"#.replace('\n', "\r\n"));
+        write_file(
+            root,
+            GLOBAL,
+            r#"<config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+    <!-- héllo 🛒 -->
+    <virtualType name="Alias&amp;Xml" type="Acme\Service\Target"/>
+    <virtualType name="Acme\Service\Target" type="Acme\Service\Target"/>
+    <preference for="ServiceInterface" type="\Acme\Service\Target"/>
+    <type name="Acme\Service\Target">
+        <arguments><argument name="adapter" xsi:type="array"><item name="nested" xsi:type="string">x</item></argument><argument name="mode" xsi:type="string">strict</argument></arguments>
+        <plugin name="global_plugin" type="GlobalPlugin" disabled="1" sortOrder="invalid"/>
+    </type>
+</config>"#,
+        );
+        let mut server = start(&project, &state);
+        let reply = query(&mut server, &format!("\\{TARGET}"), json!({"limit":100}));
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(reply["query"], format!("\\{TARGET}"));
+        let rows = reply["records"].as_array().unwrap();
+        assert_eq!(rows.len(), 12);
+        assert!(rows.iter().all(|row| row["key"] == TARGET));
+        let application = &rows[rows.len() - 2];
+        assert_eq!(application["module"], Value::Null);
+        assert_eq!(application["path"], PRIMARY);
+        assert_eq!(application["area"], "global");
+        assert_eq!(rows.last().unwrap()["module"], "Acme_Root");
+        let admin = query(
+            &mut server,
+            TARGET,
+            json!({"module":"Acme_Service", "area":"ADMINHTML","path":"./src//app/code/Acme"}),
+        );
+        let admin = admin["records"].as_array().unwrap();
+        assert_eq!(
+            admin
+                .iter()
+                .map(|row| row["kind"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["plugin", "plugin", "type", "preference", "preference"]
+        );
+        assert_eq!(admin[0]["name"], "alpha");
+        assert_eq!(admin[0]["sortOrder"], -7);
+        assert_eq!(admin[0]["disabled"], true);
+        assert_eq!(admin[0]["type"], Value::Null);
+        assert_eq!(admin[1]["name"], "zeta");
+        assert_eq!(admin[0]["line"], 2);
+        assert_eq!(admin[3]["role"], "for");
+        assert_eq!(admin[4]["role"], "type");
+        let global = query(&mut server, TARGET, json!({"path":GLOBAL}));
+        assert_eq!(global["total"], 5);
+        assert_eq!(global["records"][0]["name"], "Alias&Xml");
+        assert_eq!(global["records"][0]["line"], 3);
+        assert_eq!(global["records"][2]["role"], "type");
+        assert_eq!(
+            global["records"][3]["arguments"],
+            json!(["adapter", "mode"])
+        );
+        assert_eq!(global["records"][4]["disabled"], true);
+        assert_eq!(global["records"][4]["sortOrder"], 0);
+        let alias = query(&mut server, "Alias&Xml", json!({}));
+        assert_eq!(alias["total"], 1);
+        assert_eq!(alias["records"][0]["type"], TARGET);
+        let text = tool(&mut server, json!({"className":TARGET}));
+        assert!(text.contains("preferences for class\n"));
+        assert!(text.contains("preferences using class as implementation\n"));
+        assert!(text.contains("virtual type declarations\n"));
+        assert!(text.contains("arguments=adapter, mode"));
+    }
+
+    #[test]
+    fn di_cursors_follow_source_edits_and_malformed_files_clear_old_facts() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, MODULE, "Acme_Service");
+        let global = write_file(
+            root,
+            GLOBAL,
+            format!(
+                r#"<config><type name="{TARGET}"><plugin name="check" type="Check"/></type></config>"#
+            ),
+        );
+        let admin = write_file(
+            root,
+            ADMIN,
+            format!(r#"<config><preference for="{TARGET}" type="Admin"/></config>"#),
+        );
+        let mut server = start(&project, &state);
+        let first = query(
+            &mut server,
+            TARGET,
+            json!({"limit":"1","module":"Acme_Service"}),
+        );
+        assert_eq!(first["total"], 3);
+        assert_eq!(first["complete"], false);
+        assert_eq!(first["records"][0]["path"], ADMIN);
+        let cursor = first["nextCursor"].clone();
+        let second = query(
+            &mut server,
+            TARGET,
+            json!({"module":"Acme_Service","cursor":cursor}),
+        );
+        assert_eq!(second["offset"], 1);
+        assert_eq!(second["returned"], 2);
+        assert_eq!(second["complete"], true);
+        assert_eq!(
+            query(
+                &mut server,
+                TARGET,
+                json!({"area":"global","cursor":cursor})
+            )["status"],
+            "stale_cursor"
+        );
+        for options in [
+            json!({"cursor":"abc"}),
+            json!({"limit":0}),
+            json!({"limit":101}),
+            json!({"effectiveArea":"global"}),
+            json!({"path":"../src"}),
+        ] {
+            assert_eq!(
+                query(&mut server, TARGET, options)["status"],
+                "invalid_request"
+            );
+        }
+        assert_eq!(
+            query(&mut server, "", json!({}))["status"],
+            "invalid_request"
+        );
+        assert!(
+            tool(&mut server, json!({"className":TARGET, "area":"global"})).contains("require")
+        );
+        assert!(
+            tool(&mut server, json!({"className":TARGET, "format":"csv"}))
+                .contains("format must be")
+        );
+        assert_eq!(
+            tool(&mut server, json!({"className":"Other"})),
+            "No DI configuration matched \"Other\"."
+        );
+
+        fs::write(&global, "<config><type></config>").unwrap();
+        let partial = await_reply(
+            || query(&mut server, TARGET, json!({})),
+            |reply| reply["status"] == "partial",
+        );
+        assert_eq!(partial["incompleteSources"], json!([GLOBAL]));
+        assert_eq!(partial["records"].as_array().unwrap().len(), 1);
+        assert_eq!(partial["complete"], false);
+        assert!(
+            tool(&mut server, json!({"className":TARGET}))
+                .contains("Some DI configuration files could not be read.")
+        );
+        assert_eq!(
+            tool(&mut server, json!({"className":"Other"})),
+            "Some DI configuration files could not be read."
+        );
+        assert_eq!(
+            query(&mut server, TARGET, json!({"area":"adminhtml"}))["status"],
+            "ok"
+        );
+        assert_eq!(
+            query(
+                &mut server,
+                TARGET,
+                json!({"module":"Acme_Service","cursor":cursor})
+            )["status"],
+            "stale_cursor"
+        );
+
+        fs::write(
+            &global,
+            format!(r#"<config><virtualType name="Replacement" type="{TARGET}"/></config>"#),
+        )
+        .unwrap();
+        await_reply(
+            || query(&mut server, TARGET, json!({})),
+            |reply| reply["status"] == "ok" && reply["total"] == 2,
+        );
+        fs::remove_file(admin).unwrap();
+        let final_page = await_reply(
+            || query(&mut server, TARGET, json!({})),
+            |reply| reply["total"] == 1,
+        );
+        assert_eq!(final_page["records"][0]["name"], "Replacement");
+        drop(server);
+        let mut restarted = start(&project, &state);
+        assert_eq!(query(&mut restarted, TARGET, json!({})), final_page);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn di_uses_configured_vendor_roots_and_confines_source_aliases() {
+        use std::os::unix::fs::symlink;
+
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let root = project.path();
+        let custom = "src/deps/acme/service";
+        let old = "src/vendor/acme/service";
+        write_module(root, custom, "Acme_Service");
+        write_module(root, old, "Acme_Stale");
+        write_module(root, MODULE, "Acme_Service");
+        let body = format!(r#"<config><type name="{TARGET}"/></config>"#);
+        write_file(
+            root,
+            "src/composer.json",
+            r#"{"config":{"vendor-dir":"deps"}}"#,
+        );
+        let installed = format!("{custom}/etc/di.xml");
+        write_file(root, &installed, &body);
+        write_file(root, &format!("{old}/etc/di.xml"), &body);
+        let external = write_file(outside.path(), "di.xml", &body);
+        symlink(external, root.join(GLOBAL)).unwrap();
+        let excluded = write_file(root, "src/var/cache/ignored.xml", &body);
+        fs::create_dir_all(root.join(ADMIN).parent().unwrap()).unwrap();
+        symlink(excluded, root.join(ADMIN)).unwrap();
+        let mut server = start(&project, &state);
+        let initial = query(&mut server, TARGET, json!({}));
+        assert_eq!(initial["status"], "ok");
+        assert_eq!(initial["total"], 1);
+        assert_eq!(initial["records"][0]["path"], installed);
+        assert_eq!(initial["records"][0]["module"], "Acme_Service");
+        write_file(root, "src/composer.json", "{}");
+        let changed = await_reply(
+            || query(&mut server, TARGET, json!({})),
+            |reply| reply["records"][0]["module"] == "Acme_Stale",
+        );
+        assert_eq!(changed["total"], 1);
+        fs::create_dir_all(root.join(PRIMARY).parent().unwrap()).unwrap();
+        write_file(root, PRIMARY, vec![b' '; 2 * 1024 * 1024 + 1]);
+        let partial = await_reply(
+            || query(&mut server, TARGET, json!({})),
+            |reply| reply["status"] == "partial",
+        );
+        assert_eq!(partial["incompleteSources"], json!([PRIMARY]));
     }
 }

@@ -134,6 +134,7 @@ pub(crate) fn composer_manifest(project: &Path, magento: &Path) -> io::Result<Op
 }
 
 pub(crate) const MODULE_ORDER_PATH: &str = "app/etc/config.php";
+pub(crate) const PRIMARY_DI_PATH: &str = "app/etc/di.xml";
 
 pub(crate) fn module_order_file(project: &Path, magento: &Path) -> io::Result<Option<PathBuf>> {
     Ok(confined_target(project, &magento.join(MODULE_ORDER_PATH))?.filter(|path| path.is_file()))
@@ -151,18 +152,48 @@ pub(crate) fn source_target(
     if scope.excludes(magento, path, &target) {
         return Ok(None);
     }
-    let excluded = [
-        "generated",
-        "pub/static",
-        "var",
-        ".git",
-        "app/design",
-        "app/etc",
-    ];
-    Ok((!excluded.iter().any(|entry| {
-        target.starts_with(magento.join(entry)) || target.starts_with(project.join(entry))
-    }))
-    .then_some(target))
+    let under =
+        |dir| target.starts_with(magento.join(dir)) || target.starts_with(project.join(dir));
+    let excluded = ["generated", "pub/static", "var", ".git", "app/design"];
+    if excluded.into_iter().any(under)
+        || (under("app/etc") && path != magento.join(PRIMARY_DI_PATH))
+    {
+        return Ok(None);
+    }
+    Ok(Some(target))
+}
+
+pub(crate) fn is_area_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+pub(crate) fn config_areas(
+    project: &Path,
+    magento: &Path,
+    etc: &Path,
+    scope: &Scope,
+) -> io::Result<Option<impl Iterator<Item = io::Result<String>>>> {
+    let Some(target) = source_target(project, magento, etc, scope)?.filter(|path| path.is_dir())
+    else {
+        return Ok(None);
+    };
+    Ok(Some(fs::read_dir(target)?.filter_map(|entry| {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => return Some(Err(error)),
+        };
+        if matches!(entry.file_type(), Ok(kind) if !kind.is_dir() && !kind.is_symlink()) {
+            return None;
+        }
+        entry
+            .file_name()
+            .into_string()
+            .ok()
+            .filter(|name| is_area_name(name))
+            .map(Ok)
+    })))
 }
 
 fn packages(project: &Path, magento: &Path, root: &Path, scope: &Scope) -> Result<Vec<PathBuf>> {

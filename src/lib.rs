@@ -1,5 +1,6 @@
 mod cli_environment;
 mod dependencies;
+mod di;
 mod diagnostics;
 mod discovery;
 mod exclusions;
