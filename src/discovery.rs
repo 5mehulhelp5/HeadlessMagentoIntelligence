@@ -146,6 +146,31 @@ pub(crate) fn source_target(
     path: &Path,
     scope: &Scope,
 ) -> io::Result<Option<PathBuf>> {
+    scoped_target(project, magento, path, scope, false)
+}
+
+pub(crate) fn view_target(
+    project: &Path,
+    magento: &Path,
+    path: &Path,
+    scope: &Scope,
+) -> io::Result<Option<PathBuf>> {
+    scoped_target(
+        project,
+        magento,
+        path,
+        scope,
+        path.starts_with(magento.join("app/design")),
+    )
+}
+
+fn scoped_target(
+    project: &Path,
+    magento: &Path,
+    path: &Path,
+    scope: &Scope,
+    theme: bool,
+) -> io::Result<Option<PathBuf>> {
     let Some(target) = confined_target(project, path)? else {
         return Ok(None);
     };
@@ -154,8 +179,9 @@ pub(crate) fn source_target(
     }
     let under =
         |dir| target.starts_with(magento.join(dir)) || target.starts_with(project.join(dir));
-    let excluded = ["generated", "pub/static", "var", ".git", "app/design"];
+    let excluded = ["generated", "pub/static", "var", ".git"];
     if excluded.into_iter().any(under)
+        || (!theme && under("app/design"))
         || (under("app/etc") && path != magento.join(PRIMARY_DI_PATH))
     {
         return Ok(None);
@@ -316,6 +342,27 @@ pub(crate) fn parse_xml(xml: &str) -> Result<Document<'_>, roxmltree::Error> {
             ..ParsingOptions::default()
         },
     )
+}
+
+pub(crate) struct XmlLines(Vec<usize>);
+
+impl XmlLines {
+    pub(crate) fn new(bytes: &[u8]) -> Self {
+        Self(
+            bytes
+                .iter()
+                .enumerate()
+                .filter(|&(offset, byte)| {
+                    *byte == b'\n' || (*byte == b'\r' && bytes.get(offset + 1) != Some(&b'\n'))
+                })
+                .map(|(offset, _)| offset)
+                .collect(),
+        )
+    }
+
+    pub(crate) fn line_at(&self, offset: usize) -> usize {
+        self.0.partition_point(|&line_break| line_break < offset) + 1
+    }
 }
 
 pub(crate) fn declarations(bytes: &[u8]) -> Result<Vec<(String, Range<usize>)>> {

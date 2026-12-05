@@ -94,16 +94,8 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Vec<(usize, Declaration)>> {
     if !tag(root, "config") {
         return Ok(records);
     }
-    let line_breaks: Vec<_> = bytes
-        .iter()
-        .enumerate()
-        .filter(|&(offset, byte)| {
-            *byte == b'\n' || (*byte == b'\r' && bytes.get(offset + 1) != Some(&b'\n'))
-        })
-        .map(|(offset, _)| offset)
-        .collect();
-    let line =
-        |node: Node<'_, '_>| line_breaks.partition_point(|&offset| offset < node.range().start) + 1;
+    let lines = discovery::XmlLines::new(bytes);
+    let line = |node: Node<'_, '_>| lines.line_at(node.range().start);
     for node in root
         .children()
         .filter(|node| node.is_element() && node.tag_name().namespace().is_none())

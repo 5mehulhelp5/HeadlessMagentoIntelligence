@@ -6,6 +6,7 @@ mod discovery;
 mod exclusions;
 mod index;
 mod inspect;
+mod layout;
 mod magerun;
 mod maintenance;
 mod observers;

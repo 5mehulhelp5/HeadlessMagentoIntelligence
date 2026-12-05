@@ -22,6 +22,7 @@ use crate::{
 
 mod dependencies;
 mod di;
+mod layout;
 mod observers;
 mod refresh;
 
@@ -236,6 +237,7 @@ impl Index {
         )?;
         dependencies::create_tables(&connection)?;
         di::create_tables(&connection)?;
+        layout::create_tables(&connection)?;
         observers::create_tables(&connection)?;
         Ok(Self {
             project,
@@ -337,6 +339,18 @@ impl Index {
             discovery::module_roots(&self.project, &self.magento, &scope.exclusions, &vendor)?;
         let inventory =
             discovery::modules(&self.project, &self.magento, &scope.exclusions, &roots)?;
+        let Some(layouts) = crate::layout::sources::discover(
+            &self.project,
+            &self.magento,
+            &scope.exclusions,
+            &roots,
+            &vendor,
+            started,
+            timeout,
+        )?
+        else {
+            return Ok(None);
+        };
         let tx = self.connection.transaction()?;
         let old_paths = {
             let mut statement = tx.prepare("SELECT path FROM source")?;
@@ -405,6 +419,9 @@ impl Index {
             return Ok(None);
         }
         dependencies.finish()?;
+        if !layout::reconcile(&tx, layouts, || started.elapsed() >= timeout)? {
+            return Ok(None);
+        }
         if !di::reconcile(
             &tx,
             &self.project,
@@ -458,6 +475,13 @@ impl Index {
         key: &str,
     ) -> Result<(Vec<crate::di::Record>, Vec<crate::di::Source>)> {
         di::query(&self.connection, key)
+    }
+
+    pub(crate) fn layout_entities(
+        &self,
+        key: &str,
+    ) -> Result<(Vec<crate::layout::Record>, Vec<crate::layout::Source>)> {
+        layout::query(&self.connection, key)
     }
 
     /// Read matching declarations from the current committed snapshot.

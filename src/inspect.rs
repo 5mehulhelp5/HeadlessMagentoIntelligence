@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     dependencies, di, discovery, exclusions,
     index::{Index, ModuleMatch},
-    observers,
+    layout, observers,
     project::{Project, Settings},
 };
 
@@ -37,6 +37,7 @@ Queries:
 - `module_dependencies`: Inspect declared sequence ordering and Composer package requirements in either direction.
 - `di_config`: Find di.xml declarations related to a PHP FQN or virtual type.
 - `observers_for_event`: Find observer declarations by full or partial Magento event name and resolve area overrides.
+- `layout_entities`: Find layout handles, block names, and container names.
 
 Next: call mode `detailed_schema` with one queryType before querying."#;
 
@@ -71,6 +72,7 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
                 dependencies::NAME => dependencies::SCHEMA.into(),
                 di::NAME => di::SCHEMA.into(),
                 observers::NAME => observers::SCHEMA.into(),
+                layout::NAME => layout::SCHEMA.into(),
                 _ => unsupported(&kind).1,
             };
         }
@@ -90,8 +92,8 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
     if kind == dependencies::NAME {
         return inspect_dependencies(project, &parameters);
     }
-    if matches!(kind.as_str(), observers::NAME | di::NAME) {
-        return inspect_source_config(project, &parameters, &format, &kind);
+    if matches!(kind.as_str(), observers::NAME | di::NAME | layout::NAME) {
+        return inspect_source(project, &parameters, &format, &kind);
     }
     if kind != QUERY_TYPE {
         let (status, message) = unsupported(&kind);
@@ -177,17 +179,12 @@ fn inspect_dependencies(project: &mut Project, parameters: &Value) -> String {
     }
 }
 
-fn inspect_source_config(
-    project: &mut Project,
-    parameters: &Value,
-    format: &str,
-    kind: &str,
-) -> String {
+fn inspect_source(project: &mut Project, parameters: &Value, format: &str, kind: &str) -> String {
     let structured = format == "json";
-    let parameter = if kind == di::NAME {
-        "className"
-    } else {
-        "eventName"
+    let parameter = match kind {
+        di::NAME => "className",
+        layout::NAME => "name",
+        _ => "eventName",
     };
     let query = parameter_text(parameters, parameter).unwrap_or_default();
     let options = match Options::parse(parameters, format, kind) {
@@ -231,10 +228,10 @@ fn inspect_source_config(
             return respond_error(structured, kind, &query, Some(&options), status, &message);
         }
     };
-    if kind == di::NAME {
-        render_di(index, &query, &options, structured, &identity)
-    } else {
-        render_observers(index, &query, &options, structured, &identity)
+    match kind {
+        di::NAME => render_di(index, &query, &options, structured, &identity),
+        layout::NAME => render_layout(index, &query, &options, structured, &identity),
+        _ => render_observers(index, &query, &options, structured, &identity),
     }
 }
 
@@ -374,44 +371,129 @@ fn render_di(
     let incomplete: Vec<_> = incomplete
         .iter()
         .filter(|source| matches(source))
-        .map(|source| &source.path)
+        .map(|source| source.path.as_str())
         .collect();
     let partial = !incomplete.is_empty();
     if !structured {
         return di::render_text(key, &records, partial, DEFAULT_LIMIT, TEXT_TRUNCATED_HINT);
     }
     let records: Vec<_> = records.iter().map(|record| record.json(key)).collect();
-    let scope = options.scope();
-    let fingerprint = format!(
-        "{:x}",
-        Sha256::digest(
-            serde_json::to_vec(&(identity, kind, key, &scope, &records, &incomplete))
-                .expect("DI records are serializable")
-        )
-    );
-    let (page, next) = match options.page(records.len(), &fingerprint) {
-        Ok(page) => page,
-        Err((status, message)) => {
-            return respond_error(true, kind, query, Some(options), status, message);
+    DeclarationQuery { kind, query, key }.render(
+        options,
+        identity,
+        &records,
+        &incomplete,
+        di::INCOMPLETE,
+    )
+}
+
+fn render_layout(
+    index: &Index,
+    query: &str,
+    options: &Options,
+    structured: bool,
+    identity: &(PathBuf, PathBuf),
+) -> String {
+    let kind = layout::NAME;
+    let key = query.to_lowercase();
+    let (mut records, incomplete) = match index.layout_entities(&key) {
+        Ok(result) => result,
+        Err(error) => {
+            return respond_error(
+                structured,
+                kind,
+                query,
+                Some(options),
+                "unavailable",
+                &error.to_string(),
+            );
         }
     };
-    let status = if partial {
-        "partial"
-    } else if records.is_empty() {
-        "no_matches"
-    } else {
-        "ok"
-    };
-    let mut reply = json!({
-        "schemaVersion":1,"queryType":kind,"query":query,"scope":scope,"status":status,
-        "total":records.len(),"offset":page.start,"returned":page.len(),
-        "complete":next.is_none() && !partial,"nextCursor":next,"records":records[page]
+    records.retain(|row| {
+        options.matches_source(
+            &row.source.path,
+            Some(row.source.area.as_deref().unwrap_or_default()),
+            row.source.module.as_deref(),
+        )
     });
-    if partial {
-        reply["message"] = json!(di::INCOMPLETE);
-        reply["incompleteSources"] = json!(incomplete);
+    let incomplete: Vec<_> = incomplete
+        .iter()
+        .filter(|source| {
+            options.matches_source(
+                &source.path,
+                source.area.as_deref(),
+                source.module.as_deref(),
+            )
+        })
+        .map(|source| source.path.as_str())
+        .collect();
+    if !structured {
+        return layout::render_text(
+            query,
+            &records,
+            !incomplete.is_empty(),
+            DEFAULT_LIMIT,
+            TEXT_TRUNCATED_HINT,
+        );
     }
-    reply.to_string()
+    let records: Vec<_> = records.iter().map(layout::Record::json).collect();
+    DeclarationQuery {
+        kind,
+        query,
+        key: &key,
+    }
+    .render(options, identity, &records, &incomplete, layout::INCOMPLETE)
+}
+
+struct DeclarationQuery<'a> {
+    kind: &'static str,
+    query: &'a str,
+    key: &'a str,
+}
+
+impl DeclarationQuery<'_> {
+    fn render(
+        self,
+        options: &Options,
+        identity: &(PathBuf, PathBuf),
+        records: &[Value],
+        incomplete: &[&str],
+        message: &str,
+    ) -> String {
+        let Self { kind, query, key } = self;
+        let partial = !incomplete.is_empty();
+        let scope = options.scope();
+        let fingerprint = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&(identity, kind, key, &scope, records, incomplete))
+                    .expect("inspection records are serializable")
+            )
+        );
+        let (page, next) = match options.page(records.len(), &fingerprint) {
+            Ok(page) => page,
+            Err((status, message)) => {
+                return respond_error(true, kind, query, Some(options), status, message);
+            }
+        };
+        let status = if partial {
+            "partial"
+        } else if records.is_empty() {
+            "no_matches"
+        } else {
+            "ok"
+        };
+        let mut reply = json!({
+            "schemaVersion":1,"queryType":kind,"query":query,"scope":scope,"status":status,
+            "total":records.len(),"offset":page.start,"returned":page.len(),
+            "complete":next.is_none() && !partial,"nextCursor":next,"records":records[page]
+        });
+        if partial {
+            reply["message"] = json!(message);
+            reply["incompleteSources"] = json!(incomplete);
+        }
+        reply.to_string()
+    }
 }
 
 fn configured_project(project: &mut Project) -> Result<(Settings, PathBuf), String> {
@@ -459,7 +541,7 @@ fn normalize_type(raw: &str) -> String {
         "di" | "di_for_class" => di::NAME.into(),
         "plugins" | "plugin_method" => "plugins_for_method".into(),
         "observers" | "event_observers" => observers::NAME.into(),
-        "layout" => "layout_entities".into(),
+        "layout" => layout::NAME.into(),
         "ui" | "ui_components" => "ui_component".into(),
         "acl" | "menu" => "acl_or_menu".into(),
         _ => kind,
@@ -469,17 +551,16 @@ fn normalize_type(raw: &str) -> String {
 fn unsupported(kind: &str) -> (&'static str, String) {
     match kind {
         "" => ("invalid_request", MISSING_TYPE.into()),
-        "plugins_for_method" | "layout_entities" | "ui_component" | "ui_template"
-        | "acl_or_menu" | "js_config" => (
+        "plugins_for_method" | "ui_component" | "ui_template" | "acl_or_menu" | "js_config" => (
             "unavailable",
             format!(
-                "Query `{kind}` is unavailable in this host. Available queries: module, module_dependencies, di_config, observers_for_event."
+                "Query `{kind}` is unavailable in this host. Available queries: module, module_dependencies, di_config, observers_for_event, layout_entities."
             ),
         ),
         _ => (
             "invalid_request",
             format!(
-                "Unknown queryType `{kind}`. Supported values: module, module_dependencies, di_config, observers_for_event. Call magento_inspect with mode `help` for the compact query catalog."
+                "Unknown queryType `{kind}`. Supported values: module, module_dependencies, di_config, observers_for_event, layout_entities. Call magento_inspect with mode `help` for the compact query catalog."
             ),
         ),
     }
