@@ -4388,6 +4388,211 @@ mod observers {
         );
     }
 
+    #[test]
+    fn resolves_case_variants_across_scopes_after_merging_each_xml_scope() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        module(root, BASE, "Inspect_Base");
+        module(root, ADMIN, "Inspect_Later");
+        events(
+            root,
+            BASE,
+            r#"<event name="Order_Placed"><observer name="log" instance="BaseLogger"/></event>"#,
+        );
+        events(
+            root,
+            ADMIN,
+            r#"<event name="order_placed"><observer name="log" disabled="true"/></event>"#,
+        );
+        write_file(
+            root,
+            ORDER,
+            "<?php return ['modules'=>['Inspect_Base'=>1,'Inspect_Later'=>1]];",
+        );
+        let mut server = start(&project, &state);
+        let admin = query(
+            &mut server,
+            "order_placed",
+            json!({"effectiveArea":"adminhtml"}),
+        );
+        assert_eq!(admin["status"], "ok");
+        assert_eq!(admin["complete"], true);
+        assert_eq!(admin["total"], 2);
+        for row in admin["records"].as_array().unwrap() {
+            assert_eq!(row["status"], "disabled", "{admin}");
+            assert_eq!(row["decidedBy"], ADMIN);
+            assert_eq!(row["instance"], "BaseLogger");
+            assert_eq!(row["instanceFile"], BASE);
+        }
+
+        // The converter assigns the whole event after XML merge. An update of
+        // the first spelling in a later module does not move its DOM position.
+        events(
+            root,
+            BASE,
+            r#"
+<event name="Mixed"><observer name="first_only" instance="First"/><observer name="both" disabled="true"/></event>
+<event name="mixed"><observer name="both" instance="Second"/></event>
+<event name="Empty_Wins"><observer name="lost" instance="Lost"/></event>
+<event name="empty_wins"/>"#,
+        );
+        events(
+            root,
+            LATER,
+            r#"<event name="Mixed"><observer name="both" instance="LegacyUpdate"/></event>"#,
+        );
+        let global = await_reply(
+            || query(&mut server, "mixed", json!({"effectiveArea":"global"})),
+            |reply| reply["total"] == 4,
+        );
+        assert_eq!(global["records"][0]["status"], "applies", "{global}");
+        assert_eq!(global["records"][0]["instance"], "Second");
+        assert_eq!(global["records"][0]["key"], "mixed");
+        for row in &global["records"].as_array().unwrap()[1..] {
+            assert_eq!(row["status"], "overridden");
+            assert_eq!(row["decidedBy"], BASE);
+        }
+        let empty = query(&mut server, "empty_wins", json!({"effectiveArea":"global"}));
+        assert_eq!(empty["total"], 1);
+        assert_eq!(empty["records"][0]["status"], "overridden");
+        assert_eq!(empty["records"][0]["decidedBy"], BASE);
+        let declared = query(&mut server, "mixed", json!({}));
+        assert_eq!(declared["total"], 4);
+        assert_eq!(declared["records"][0]["key"], "Mixed");
+        assert_eq!(declared["records"][3]["key"], "mixed");
+
+        events(
+            root,
+            BASE,
+            r#"<event name="Shipped"><observer name="log" instance="GlobalLogger"/></event>"#,
+        );
+        events(
+            root,
+            ADMIN,
+            r#"
+<event name="Shipped"><observer name="log" disabled="true"/></event>
+<event name="shipped"><observer name="inventory" instance="UpdateInventory"/></event>"#,
+        );
+        let combined = await_reply(
+            || query(&mut server, "shipped", json!({"effectiveArea":"adminhtml"})),
+            |reply| reply["total"] == 3,
+        );
+        let rows = combined["records"].as_array().unwrap();
+        assert_eq!(
+            rows.iter().filter(|row| row["status"] == "applies").count(),
+            2
+        );
+        assert_eq!(
+            rows.iter().find(|row| row["path"] == BASE).unwrap()["instance"],
+            "GlobalLogger"
+        );
+        assert_eq!(
+            rows.iter()
+                .find(|row| row["declaredDisabled"] == true)
+                .unwrap()["status"],
+            "overridden"
+        );
+    }
+
+    #[test]
+    fn ignores_the_reserved_global_directory_at_runtime() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        module(root, BASE, "Inspect_Base");
+        events(
+            root,
+            BASE,
+            r#"<event name="placed"><observer name="log" instance="Handler"/></event>"#,
+        );
+        let unused = "src/vendor/inspect/base/etc/global/events.xml";
+        events(
+            root,
+            unused,
+            r#"<event name="placed"><observer name="log" disabled="true"/></event>"#,
+        );
+        write_file(
+            root,
+            ORDER,
+            "<?php return ['modules'=>['Inspect_Base'=>1]];",
+        );
+        let mut server = start(&project, &state);
+        for area in ["frontend", "global"] {
+            let reply = query(&mut server, "placed", json!({"effectiveArea":area}));
+            assert_eq!(reply["status"], "ok");
+            assert_eq!(reply["complete"], true);
+            assert_eq!(reply["records"][0]["path"], BASE);
+            assert_eq!(reply["records"][0]["status"], "applies", "{reply}");
+            assert_eq!(reply["records"][0]["decidedBy"], Value::Null);
+            assert_eq!(reply["records"][1]["path"], unused);
+            assert_eq!(reply["records"][1]["status"], "not_loaded");
+        }
+        let declared = query(&mut server, "placed", json!({"area":"global"}));
+        assert_eq!(declared["total"], 2);
+        write_file(root, unused, "<config><event></config>");
+        drop(server);
+        let mut restarted = start(&project, &state);
+        let reply = query(
+            &mut restarted,
+            "placed",
+            json!({"effectiveArea":"frontend"}),
+        );
+        assert_eq!(reply["status"], "ok");
+        assert_eq!(reply["complete"], true);
+        assert_eq!(
+            query(&mut restarted, "placed", json!({}))["incompleteSources"],
+            json!([unused])
+        );
+    }
+
+    #[test]
+    fn unreadable_observer_sources_only_affect_effective_coverage_when_loadable() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        let broken = "src/app/code/Inspect/Off/etc/events.xml";
+        module(root, BASE, "Inspect_Base");
+        module(root, broken, "Inspect_Off");
+        events(
+            root,
+            BASE,
+            r#"<event name="placed"><observer name="log" instance="Handler"/></event>"#,
+        );
+        write_file(root, broken, "<config><event></config>");
+        let config = write_file(
+            root,
+            ORDER,
+            "<?php return ['modules'=>['Inspect_Base'=>1,'Inspect_Off'=>0]];",
+        );
+        let mut server = start(&project, &state);
+        let options = json!({"effectiveArea":"frontend","module":"Inspect_Base"});
+        let effective = query(&mut server, "placed", options.clone());
+        assert_eq!(effective["status"], "ok", "{effective}");
+        assert_eq!(effective["complete"], true);
+        assert_eq!(effective["records"][0]["status"], "applies");
+        let declarations = query(&mut server, "placed", json!({}));
+        assert_eq!(declarations["status"], "partial");
+        assert_eq!(declarations["incompleteSources"], json!([broken]));
+        fs::write(
+            &config,
+            "<?php return ['modules'=>['Inspect_Base'=>1,'Inspect_Off'=>1]];",
+        )
+        .unwrap();
+        let enabled = await_reply(
+            || query(&mut server, "placed", options.clone()),
+            |reply| reply["status"] == "partial",
+        );
+        assert_eq!(enabled["incompleteSources"], json!([broken]));
+        fs::remove_file(config).unwrap();
+        let unknown = await_reply(
+            || query(&mut server, "placed", options.clone()),
+            |reply| reply["mode"] == "candidates",
+        );
+        assert_eq!(unknown["incompleteSources"], json!([broken]));
+        assert_eq!(unknown["complete"], false);
+    }
+
     #[cfg(unix)]
     #[test]
     fn reads_a_linked_module_order_and_confines_observer_sources() {

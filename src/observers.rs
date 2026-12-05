@@ -1,6 +1,7 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Write,
+    path::Path,
 };
 
 use anyhow::Result;
@@ -33,15 +34,30 @@ pub(crate) const INCOMPLETE: &str = "Some observer declarations could not be rea
 pub(crate) type ModuleOrder = Vec<(String, bool)>;
 
 pub(crate) struct Declaration {
-    pub event: String,
     pub name: String,
     pub line: usize,
     pub instance: Option<String>,
     pub disabled: Option<bool>,
 }
 
+pub(crate) struct Event {
+    pub name: String,
+    pub observers: Vec<Declaration>,
+}
+
 pub(crate) struct Record {
+    pub event: String,
+    pub lookup_key: String,
     pub declaration: Declaration,
+    pub path: String,
+    pub area: String,
+    pub module: Option<String>,
+}
+
+pub(crate) struct EventOrigin {
+    pub name: String,
+    pub lookup_key: String,
+    pub position: usize,
     pub path: String,
     pub area: String,
     pub module: Option<String>,
@@ -55,6 +71,7 @@ pub(crate) struct IncompleteSource {
 
 pub(crate) struct Snapshot {
     pub records: Vec<Record>,
+    pub events: Vec<EventOrigin>,
     pub incomplete: Vec<IncompleteSource>,
     pub order: Option<ModuleOrder>,
 }
@@ -69,16 +86,16 @@ pub(crate) fn is_area_name(name: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-pub(crate) fn parse_events(bytes: &[u8]) -> Result<Vec<Declaration>> {
+pub(crate) fn parse_events(bytes: &[u8]) -> Result<Vec<Event>> {
     let xml = std::str::from_utf8(bytes)?;
     let document = discovery::parse_xml(xml)?;
     let root = document.root_element();
-    let mut declarations = Vec::new();
+    let mut events = Vec::new();
     let has_tag = |node: roxmltree::Node<'_, '_>, name| {
         node.has_tag_name(name) && node.tag_name().namespace().is_none()
     };
     if !has_tag(root, "config") {
-        return Ok(declarations);
+        return Ok(events);
     }
     let mut line = 1;
     let mut from = 0;
@@ -86,6 +103,7 @@ pub(crate) fn parse_events(bytes: &[u8]) -> Result<Vec<Declaration>> {
         let Some(event_name) = event.attribute("name") else {
             continue;
         };
+        let mut observers = Vec::new();
         for node in event.children().filter(|node| has_tag(*node, "observer")) {
             let start = node.range().start;
             line += xml.as_bytes()[from..start]
@@ -97,8 +115,7 @@ pub(crate) fn parse_events(bytes: &[u8]) -> Result<Vec<Declaration>> {
                 })
                 .count();
             from = start;
-            declarations.push(Declaration {
-                event: event_name.into(),
+            observers.push(Declaration {
                 name: node.attribute("name").unwrap_or("-").into(),
                 line,
                 instance: node
@@ -109,8 +126,12 @@ pub(crate) fn parse_events(bytes: &[u8]) -> Result<Vec<Declaration>> {
                 disabled: node.attribute("disabled").map(|value| value == "true"),
             });
         }
+        events.push(Event {
+            name: event_name.into(),
+            observers,
+        });
     }
-    Ok(declarations)
+    Ok(events)
 }
 
 pub(crate) struct Decision<'a> {
@@ -143,7 +164,7 @@ impl<'a> Decision<'a> {
         let source = self.source;
         let declaration = &source.declaration;
         json!({
-            "kind":"observer","key":declaration.event,"target":declaration.event,
+            "kind":"observer","key":source.event,"target":source.event,
             "path":source.path,"line":declaration.line,"area":source.area,"module":source.module,
             "name":declaration.name,"observerName":declaration.name,"status":self.status,
             "decidedBy":self.decided_by,"instance":self.instance,"instanceFile":self.instance_file,
@@ -183,6 +204,7 @@ pub(crate) struct Resolution<'a> {
     pub message: String,
     pub complete: bool,
     pub decisions: Vec<Decision<'a>>,
+    pub incomplete: Vec<&'a IncompleteSource>,
 }
 
 pub(crate) fn resolve<'a>(snapshot: &'a Snapshot, effective_area: Option<&str>) -> Resolution<'a> {
@@ -196,6 +218,7 @@ pub(crate) fn resolve<'a>(snapshot: &'a Snapshot, effective_area: Option<&str>) 
                 .iter()
                 .map(|row| Decision::new(row, "declaration"))
                 .collect(),
+            incomplete: snapshot.incomplete.iter().collect(),
         };
     };
     let order = snapshot.order.as_ref().map(|modules| {
@@ -206,9 +229,13 @@ pub(crate) fn resolve<'a>(snapshot: &'a Snapshot, effective_area: Option<&str>) 
             .collect::<BTreeMap<_, _>>()
     });
     let mut decisions = Vec::new();
+    let winning_events = order
+        .as_ref()
+        .map(|order| scope_event_winners(&snapshot.events, area, order))
+        .unwrap_or_default();
     for records in snapshot
         .records
-        .chunk_by(|a, b| a.declaration.event == b.declaration.event)
+        .chunk_by(|a, b| a.lookup_key == b.lookup_key)
     {
         let mut by_name = HashMap::new();
         let mut groups = Vec::<Vec<&Record>>::new();
@@ -222,7 +249,7 @@ pub(crate) fn resolve<'a>(snapshot: &'a Snapshot, effective_area: Option<&str>) 
             groups[index].push(row);
         }
         for group in groups {
-            merge_group(group, area, order.as_ref(), &mut decisions);
+            merge_group(group, area, order.as_ref(), &winning_events, &mut decisions);
         }
     }
     decisions.sort_by_key(|decision| decision.status != "applies");
@@ -236,23 +263,73 @@ pub(crate) fn resolve<'a>(snapshot: &'a Snapshot, effective_area: Option<&str>) 
         },
         complete: known,
         decisions,
+        incomplete: snapshot
+            .incomplete
+            .iter()
+            .filter(|source| {
+                applicable(&source.path, source.area.as_deref(), area)
+                    && source
+                        .module
+                        .as_deref()
+                        .and_then(|module| order.as_ref()?.get(module))
+                        .is_none_or(|&(_, enabled)| enabled)
+            })
+            .collect(),
     }
+}
+
+type ScopeEvents<'a> = HashMap<(&'a str, &'a str), &'a EventOrigin>;
+
+fn scope_event_winners<'a>(
+    events: &'a [EventOrigin],
+    area: &str,
+    order: &BTreeMap<&str, (usize, bool)>,
+) -> ScopeEvents<'a> {
+    let mut loaded: Vec<_> = events
+        .iter()
+        .filter_map(|event| {
+            let &(rank, enabled) = order.get(event.module.as_deref()?)?;
+            (enabled && applicable(&event.path, Some(&event.area), area)).then_some((rank, event))
+        })
+        .collect();
+    loaded.sort_unstable_by_key(|(rank, event)| (*rank, event.path.as_str(), event.position));
+
+    // XML merges by the original name while keeping each node's first position.
+    // The converter then replaces the whole observer map for a lowercase key.
+    let mut inserted = HashSet::new();
+    let mut winners = HashMap::new();
+    for (_, event) in loaded {
+        let scope = event.area.as_str();
+        if inserted.insert((scope, event.name.as_str())) {
+            winners.insert((scope, event.lookup_key.as_str()), event);
+        }
+    }
+    winners
 }
 
 fn merge_group<'a>(
     records: Vec<&'a Record>,
     area: &str,
     order: Option<&BTreeMap<&str, (usize, bool)>>,
+    winning_events: &ScopeEvents<'a>,
     decisions: &mut Vec<Decision<'a>>,
 ) {
     let mut loaded = Vec::new();
     for row in records {
         let status = match row.module.as_deref() {
-            Some(module) if applicable(&row.area, area) => match order {
+            Some(module) if applicable(&row.path, Some(&row.area), area) => match order {
                 None => "candidate",
                 Some(order) => match order.get(module) {
                     Some(&(rank, true)) => {
-                        loaded.push((row.area != "global", rank, row));
+                        let winner =
+                            winning_events.get(&(row.area.as_str(), row.lookup_key.as_str()));
+                        if let Some(winner) = winner.filter(|event| event.name != row.event) {
+                            let mut decision = Decision::new(row, "overridden");
+                            decision.decided_by = Some(&winner.path);
+                            decisions.push(decision);
+                        } else {
+                            loaded.push((row.area != "global", rank, row));
+                        }
                         continue;
                     }
                     Some(&(_, false)) => "disabled_module",
@@ -313,8 +390,10 @@ fn merge_group<'a>(
     decisions.extend(merged.into_iter().rev());
 }
 
-pub(crate) fn applicable(source: &str, effective: &str) -> bool {
-    source == "global" || source == effective
+fn applicable(path: &str, source: Option<&str>, effective: &str) -> bool {
+    // The global scope loads etc/events.xml. Keep misplaced files as source evidence.
+    !Path::new(path).ends_with("etc/global/events.xml")
+        && source.is_none_or(|area| area == "global" || area == effective)
 }
 
 pub(crate) fn render_text(
@@ -346,13 +425,12 @@ pub(crate) fn render_text(
             format!("No Magento events matched \"{event}\".")
         };
     }
-    let groups =
-        decisions.chunk_by(|a, b| a.source.declaration.event == b.source.declaration.event);
+    let groups = decisions.chunk_by(|a, b| a.source.event == b.source.event);
     let count = groups.clone().count();
     let mut text = format!("Found {count} event match(es) for \"{event}\".");
     let mut truncated = count > 20;
     for group in groups.take(20) {
-        let _ = write!(text, "\n\n{}", group[0].source.declaration.event);
+        let _ = write!(text, "\n\n{}", group[0].source.event);
         truncated |= group.len() > 10;
         for decision in group.iter().take(10) {
             let source = decision.source;

@@ -6,19 +6,24 @@ use std::{
 };
 
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
 use crate::{
     discovery::{MAX_SOURCE_BYTES, module_order_file, read_limited, relative, source_target},
     exclusions::Scope,
-    observers::{self, Declaration, IncompleteSource, Record, Snapshot},
+    observers::{self, Declaration, EventOrigin, IncompleteSource, Record, Snapshot},
 };
 
 pub(super) fn create_tables(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "BEGIN IMMEDIATE;
-         CREATE TABLE IF NOT EXISTS observer_source (
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    let had_event_table: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'observer_event')",
+        [],
+        |row| row.get(0),
+    )?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS observer_source (
              path TEXT PRIMARY KEY,
              etc TEXT NOT NULL,
              area TEXT,
@@ -35,13 +40,24 @@ pub(super) fn create_tables(db: &Connection) -> Result<()> {
              instance TEXT,
              disabled INTEGER
          );
+         CREATE TABLE IF NOT EXISTS observer_event (
+             source TEXT NOT NULL REFERENCES observer_source(path) ON DELETE CASCADE,
+             position INTEGER NOT NULL,
+             name TEXT NOT NULL,
+             lookup_key TEXT NOT NULL,
+             PRIMARY KEY (source, position)
+         );
          CREATE INDEX IF NOT EXISTS observer_by_source ON observer(source);
          CREATE TABLE IF NOT EXISTS observer_order (
              id INTEGER PRIMARY KEY CHECK(id = 1),
              modules TEXT
-         );
-         COMMIT;",
+         );",
     )?;
+    if !had_event_table {
+        // A prior snapshot has observer rows but lacks event node order.
+        tx.execute("DELETE FROM observer_source", [])?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -174,37 +190,45 @@ impl Scan<'_> {
             return Ok(());
         }
         let etc = relative(self.project, etc)?;
-        let declarations = bytes
+        let events = bytes
             .ok()
             .and_then(|bytes| observers::parse_events(&bytes).ok());
         self.db
             .execute("DELETE FROM observer_source WHERE path = ?1", [&file])?;
         self.db.execute(
             "INSERT INTO observer_source VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![file, etc, area, fingerprint, declarations.is_some()],
+            params![file, etc, area, fingerprint, events.is_some()],
         )?;
-        let mut stmt = self.db.prepare_cached(
+        let mut insert_event = self.db.prepare_cached(
+            "INSERT INTO observer_event (source, position, name, lookup_key) VALUES (?1, ?2, ?3, ?4)"
+        )?;
+        let mut insert_observer = self.db.prepare_cached(
             "INSERT INTO observer (source, event, lookup_key, name, line, instance, disabled)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
-        for row in declarations.into_iter().flatten() {
-            stmt.execute(params![
-                file,
-                row.event,
-                row.event.to_lowercase(),
-                row.name,
-                row.line,
-                row.instance,
-                row.disabled
-            ])?;
+        for (position, event) in events.into_iter().flatten().enumerate() {
+            let key = event.name.to_lowercase();
+            insert_event.execute(params![file, position, event.name, key])?;
+            for row in event.observers {
+                insert_observer.execute(params![
+                    file,
+                    event.name,
+                    key,
+                    row.name,
+                    row.line,
+                    row.instance,
+                    row.disabled
+                ])?;
+            }
         }
         Ok(())
     }
 }
 
 pub(super) fn query(db: &Connection, event: &str, effective: bool) -> Result<Snapshot> {
+    let query = event.to_lowercase();
     let mut stmt = db.prepare_cached(
-        "SELECT o.event, o.name, o.line, o.instance, o.disabled, s.path, s.area,
+        "SELECT o.event, o.lookup_key, o.name, o.line, o.instance, o.disabled, s.path, s.area,
                 (SELECT m.name FROM module m WHERE m.source = s.etc || '/module.xml'
                  ORDER BY m.start_byte LIMIT 1)
          FROM observer o JOIN observer_source s ON s.path = o.source
@@ -213,18 +237,19 @@ pub(super) fn query(db: &Connection, event: &str, effective: bool) -> Result<Sna
                   o.lookup_key, o.event, s.path, o.line, o.name, o.id",
     )?;
     let records = stmt
-        .query_map([event.to_lowercase()], |row| {
+        .query_map([&query], |row| {
             Ok(Record {
+                event: row.get(0)?,
+                lookup_key: row.get(1)?,
                 declaration: Declaration {
-                    event: row.get(0)?,
-                    name: row.get(1)?,
-                    line: row.get(2)?,
-                    instance: row.get(3)?,
-                    disabled: row.get(4)?,
+                    name: row.get(2)?,
+                    line: row.get(3)?,
+                    instance: row.get(4)?,
+                    disabled: row.get(5)?,
                 },
-                path: row.get(5)?,
-                area: row.get(6)?,
-                module: row.get(7)?,
+                path: row.get(6)?,
+                area: row.get(7)?,
+                module: row.get(8)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -257,9 +282,73 @@ pub(super) fn query(db: &Connection, event: &str, effective: bool) -> Result<Sna
     } else {
         None
     };
+    let events = if order.is_some() {
+        event_origins(db, &query)?
+    } else {
+        Vec::new()
+    };
     Ok(Snapshot {
         records,
+        events,
         incomplete,
         order,
     })
+}
+
+fn event_origins(db: &Connection, query: &str) -> Result<Vec<EventOrigin>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT e.name, e.lookup_key, e.position, s.path, s.area,
+                (SELECT m.name FROM module m WHERE m.source = s.etc || '/module.xml'
+                 ORDER BY m.start_byte LIMIT 1)
+         FROM observer_event e JOIN observer_source s ON s.path = e.source
+         WHERE instr(e.lookup_key, ?1) > 0",
+    )?;
+    Ok(stmt
+        .query_map([query], |row| {
+            Ok(EventOrigin {
+                name: row.get(0)?,
+                lookup_key: row.get(1)?,
+                position: row.get(2)?,
+                path: row.get(3)?,
+                area: row.get(4)?,
+                module: row.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalidates_pre_event_order_fingerprints_and_reuses_the_new_snapshot() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        create_tables(&db).unwrap();
+        db.execute_batch(
+            "DROP TABLE observer_event;
+             INSERT INTO observer_source VALUES ('etc/events.xml', 'etc', 'global', x'BEEF', 1);
+             INSERT INTO observer VALUES (1, 'etc/events.xml', 'placed', 'placed', 'log', 1, 'Handler', NULL);",
+        )
+        .unwrap();
+        create_tables(&db).unwrap();
+        let rows = |table: &str| {
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get::<_, usize>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(rows("observer_source"), 0);
+        assert_eq!(rows("observer"), 0);
+
+        db.execute_batch(
+            "INSERT INTO observer_source VALUES ('etc/events.xml', 'etc', 'global', x'BEEF', 1);
+             INSERT INTO observer_event VALUES ('etc/events.xml', 0, 'Placed', 'placed');",
+        )
+        .unwrap();
+        create_tables(&db).unwrap();
+        assert_eq!(rows("observer_source"), 1);
+        assert_eq!(rows("observer_event"), 1);
+    }
 }

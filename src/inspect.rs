@@ -239,19 +239,16 @@ fn inspect_observers(project: &mut Project, parameters: &Value, format: &str) ->
         let source = decision.source;
         options.matches_source(&source.path, Some(&source.area), source.module.as_deref())
     });
-    let incomplete: Vec<_> = snapshot
+    let incomplete: Vec<_> = resolution
         .incomplete
         .iter()
-        .filter(|source| match options.effective_area.as_deref() {
-            Some(area) => source
-                .area
-                .as_deref()
-                .is_none_or(|source| observers::applicable(source, area)),
-            None => options.matches_source(
-                &source.path,
-                source.area.as_deref(),
-                source.module.as_deref(),
-            ),
+        .filter(|source| {
+            options.effective_area.is_some()
+                || options.matches_source(
+                    &source.path,
+                    source.area.as_deref(),
+                    source.module.as_deref(),
+                )
         })
         .map(|source| source.path.as_str())
         .collect();
