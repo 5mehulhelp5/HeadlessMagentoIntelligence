@@ -1,5 +1,5 @@
 use std::{
-    fs,
+    fs::{self, File},
     path::{Path, PathBuf},
 };
 
@@ -10,13 +10,14 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     discovery,
+    exclusions::{self, Policy},
     index::{Index, acquire_lock},
 };
 
-const MAX_SETTINGS_BYTES: u64 = 65_536;
+const MAX_SETTINGS_BYTES: u64 = 8 * 1024 * 1024;
 const SETTINGS_VERSION: u32 = 1;
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Settings {
     schema_version: u32,
@@ -25,6 +26,29 @@ pub(crate) struct Settings {
     pub magento_path: Option<PathBuf>,
     pub(crate) cli_tool_candidates: Vec<String>,
     pub(crate) revision: u64,
+    #[serde(default = "default_exclusion_setting")]
+    pub(crate) exclude_generated_files: bool,
+    #[serde(default)]
+    pub(crate) additional_excluded_paths: Vec<String>,
+    #[serde(default)]
+    pub(crate) exclusions_reset: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) managed_exclusion_paths: Vec<PathBuf>,
+}
+
+fn default_exclusion_setting() -> bool {
+    true
+}
+
+impl Settings {
+    pub(crate) fn advance_revision(&mut self) -> Result<()> {
+        self.revision += 1;
+        ensure!(
+            self.revision < i64::MAX as u64,
+            "Settings revision is out of range."
+        );
+        Ok(())
+    }
 }
 
 pub struct Project {
@@ -78,6 +102,10 @@ impl Project {
                     .map(str::to_owned)
                     .to_vec(),
                     revision: 0,
+                    exclude_generated_files: default_exclusion_setting(),
+                    additional_excluded_paths: Vec::new(),
+                    exclusions_reset: false,
+                    managed_exclusion_paths: Vec::new(),
                 });
             }
             result => result?,
@@ -89,6 +117,12 @@ impl Project {
                 && settings.project_path == self.path
                 && settings.revision < i64::MAX as u64
                 && settings.cli_tool_candidates.len() <= 100
+                && settings.additional_excluded_paths.len() <= exclusions::MAX_PATHS
+                && settings.managed_exclusion_paths.len() <= exclusions::MAX_MANAGED_PATHS
+                && settings
+                    .managed_exclusion_paths
+                    .iter()
+                    .all(|path| path.starts_with(&self.path))
                 && settings
                     .magento_path
                     .as_ref()
@@ -98,21 +132,31 @@ impl Project {
         Ok(settings)
     }
 
-    pub(crate) fn index(&mut self, root: &Path) -> Result<&mut Index> {
+    pub(crate) fn index_database(&self, root: &Path) -> Result<PathBuf> {
+        let root_key = format!(
+            "{:x}",
+            Sha256::digest(root.to_str().context("Magento root must be UTF-8")?)
+        );
+        Ok(self
+            .state
+            .join("index-v1")
+            .join(&self.identity)
+            .join(format!("{root_key}.sqlite3")))
+    }
+
+    pub(crate) fn index(&mut self, root: &Path, policy: Policy) -> Result<&mut Index> {
         if self.index.as_ref().is_none_or(|index| index.root() != root) {
             self.index = None;
-            let root_key = format!(
-                "{:x}",
-                Sha256::digest(root.to_str().context("Magento root must be UTF-8")?)
-            );
-            let directory = self.state.join("index-v1").join(&self.identity);
-            fs::create_dir_all(&directory)?;
+            let database = self.index_database(root)?;
+            let directory = database.parent().expect("index database has a parent");
+            fs::create_dir_all(directory)?;
             // Hold one checkout lock even when two sessions select different Magento roots.
             let lock = acquire_lock(&directory.join("checkout.lock"))?;
-            let database = directory.join(format!("{root_key}.sqlite3"));
             self.index = Some(Index::open_with_writer(&self.path, root, &database, lock)?);
         }
-        Ok(self.index.as_mut().expect("index opened above"))
+        let index = self.index.as_mut().expect("index opened above");
+        index.set_exclusion_policy(policy)?;
+        Ok(index)
     }
 
     pub(crate) fn root(&self) -> Value {
@@ -132,16 +176,12 @@ impl Project {
         match action {
             "help" => {
                 json!({"status":"ok", "successful":true, "actions":["help","status","configure"],
-                "settings":["magentoPath","enabled","cliToolCandidates"],"unsupported":["excludeGeneratedFiles"]})
+                "settings":["magentoPath","enabled","cliToolCandidates","excludeGeneratedFiles"]})
             }
             "status" => match self.load() {
                 Ok(settings) => self.status(&settings),
                 Err(error) => failure("invalid_configuration", &error.to_string()),
             },
-            "configure" if !args["excludeGeneratedFiles"].is_null() => failure(
-                "unsupported_capability",
-                "HCE indexing exclusion configuration is not supported by this module; no settings were changed.",
-            ),
             "configure" => self.update(args),
             _ => failure(
                 "invalid_request",
@@ -153,16 +193,21 @@ impl Project {
     fn status(&self, settings: &Settings) -> Value {
         json!({"status":"ok","successful":true,"projectPath":self.path,"settings":settings,
                "settingsFile":self.settings_file(),"configurationWritten":false,"persistence":"host_file",
-               "indexingExclusionsSupported":false})
+               "indexingExclusionsSupported":true})
+    }
+
+    pub(crate) fn settings_lock(&self) -> Result<File> {
+        let path = self.settings_file();
+        fs::create_dir_all(path.parent().expect("settings has a parent"))?;
+        acquire_lock(&path.with_extension("lock"))
+    }
+
+    pub(crate) fn store_settings(&self, settings: &Settings) -> Result<()> {
+        write_settings(&self.settings_file(), settings)
     }
 
     fn update(&mut self, args: &Value) -> Value {
-        let settings_file = self.settings_file();
-        let directory = settings_file.parent().expect("settings has a parent");
-        let _lock = match fs::create_dir_all(directory)
-            .map_err(anyhow::Error::from)
-            .and_then(|_| acquire_lock(&settings_file.with_extension("lock")))
-        {
+        let _lock = match self.settings_lock() {
             Ok(lock) => lock,
             Err(error) => return failure("storage_error", &error.to_string()),
         };
@@ -174,7 +219,7 @@ impl Project {
             Ok(settings) => settings,
             Err(error) => return failure("invalid_request", &error.to_string()),
         };
-        if let Err(error) = write_settings(&settings_file, &after) {
+        if let Err(error) = self.store_settings(&after) {
             return failure("storage_error", &error.to_string());
         }
         if before.magento_path != after.magento_path || !after.enabled {
@@ -252,11 +297,16 @@ impl Project {
                 }
             }
         }
-        after.revision += 1;
-        ensure!(
-            after.revision < i64::MAX as u64,
-            "Settings revision is out of range."
-        );
+        if let Some(exclude) = args["excludeGeneratedFiles"].as_bool() {
+            after.exclude_generated_files = exclude;
+            after.exclusions_reset = false;
+        }
+        if after.magento_path != before.magento_path
+            || (!after.enabled || !after.exclude_generated_files || after.exclusions_reset)
+        {
+            after.managed_exclusion_paths.clear();
+        }
+        after.advance_revision()?;
         Ok(after)
     }
 }

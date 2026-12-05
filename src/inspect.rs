@@ -4,7 +4,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{discovery, index::ModuleMatch, project::Project};
+use crate::{discovery, exclusions, index::ModuleMatch, project::Project};
 
 const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 100;
@@ -89,7 +89,7 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
             );
         }
     };
-    let root = match (settings.enabled, settings.magento_path) {
+    let root = match (settings.enabled, settings.magento_path.as_deref()) {
         (false, _) => {
             project.index = None;
             return respond_error(
@@ -111,7 +111,7 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
                 "Magento root is not configured; use configure_magento_project.",
             );
         }
-        (true, Some(root)) => match discovery::resolve_root(&project.path, &root) {
+        (true, Some(root)) => match discovery::resolve_root(&project.path, root) {
             Ok(root) => root,
             Err(_) => {
                 return respond_error(
@@ -152,7 +152,7 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
     }
 
     let identity = (project.path.clone(), root.clone());
-    let index = match project.index(&root) {
+    let index = match project.index(&root, exclusions::policy(&settings)) {
         Ok(index) => index,
         Err(error) => {
             let message = error.to_string();

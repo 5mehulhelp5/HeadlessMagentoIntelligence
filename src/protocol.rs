@@ -12,7 +12,8 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
 use crate::{
-    cli_environment, diagnostics, inspect, magerun, maintenance, project::Project, skills,
+    cli_environment, diagnostics, exclusions, inspect, magerun, maintenance, project::Project,
+    skills,
 };
 
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -23,7 +24,9 @@ const MAX_QUEUED_MESSAGES: usize = MAX_QUEUED_REQUESTS * 2;
 #[derive(Clone, Copy)]
 enum Tool {
     Configure,
+    ConfigureExclusions,
     DescribeCliEnvironment,
+    GetExclusions,
     Root,
     Diagnostics,
     Inspect,
@@ -33,9 +36,11 @@ enum Tool {
     Skills,
 }
 
-const TOOLS: [Tool; 9] = [
+const TOOLS: [Tool; 11] = [
     Tool::Configure,
+    Tool::ConfigureExclusions,
     Tool::DescribeCliEnvironment,
+    Tool::GetExclusions,
     Tool::Root,
     Tool::Diagnostics,
     Tool::Inspect,
@@ -49,6 +54,8 @@ impl Tool {
     fn name(self) -> &'static str {
         match self {
             Self::Configure => "configure_magento_project",
+            Self::ConfigureExclusions => "configure_magento_indexing_exclusions",
+            Self::GetExclusions => "get_magento_indexing_exclusions",
             Self::DescribeCliEnvironment => "describe_magento_cli_environment",
             Self::Root => "get_magento_root_path",
             Self::Diagnostics => "magento_diagnostics",
@@ -63,10 +70,21 @@ impl Tool {
     fn details(self) -> (&'static str, Value, &'static [&'static str]) {
         match self {
             Self::Configure => (
-                "Read or persist HCE Magento project settings. action=status (default) is read-only; configure explicitly updates enabled, magentoPath and/or cliToolCandidates. Paths belong to the opened project. Indexing exclusions are unavailable. Settings survive tool calls and engine restarts.",
+                "Read or persist Magento project settings. Use status to read settings and configure to update enabled, magentoPath, cliToolCandidates, or excludeGeneratedFiles. Paths belong to the opened project. Settings survive tool calls and engine restarts.",
                 json!({"action":{"type":"string"}, "magentoPath":{"type":"string"},
                     "enabled":{"type":"boolean"}, "cliToolCandidates":{"type":"array","items":{"type":"string"}},
                     "excludeGeneratedFiles":{"type":"boolean"}}),
+                &[],
+            ),
+            Self::ConfigureExclusions => (
+                "Manage Magento indexing exclusions. Use preview or status to inspect proposed changes, apply or update to save exclusions, and reset to remove them. additionalPaths accepts project-relative output directories such as .runtime/.",
+                json!({"action":{"type":"string"}, "enabled":{"type":"boolean"},
+                    "additionalPaths":{"type":"array","items":{"type":"string"}}}),
+                &[],
+            ),
+            Self::GetExclusions => (
+                "Read Magento indexing exclusion settings, effective paths, reasons, skipped candidates, and pending index refresh. Use configure_magento_indexing_exclusions in preview mode to inspect proposed changes.",
+                json!({}),
                 &[],
             ),
             Self::DescribeCliEnvironment => (
@@ -125,7 +143,11 @@ impl Tool {
             "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}});
         if matches!(
             self,
-            Self::Diagnostics | Self::DescribeCliEnvironment | Self::Magerun | Self::Maintenance
+            Self::Diagnostics
+                | Self::DescribeCliEnvironment
+                | Self::Magerun
+                | Self::Maintenance
+                | Self::GetExclusions
         ) {
             schema["annotations"] = json!({"readOnlyHint":true});
         }
@@ -136,6 +158,8 @@ impl Tool {
         let project = &mut server.project;
         match self {
             Self::Configure => project.configure(args).to_string(),
+            Self::ConfigureExclusions => exclusions::configure(project, args, cancelled),
+            Self::GetExclusions => exclusions::status(project),
             Self::DescribeCliEnvironment => cli_environment::describe(project).to_string(),
             Self::Root => project.root().to_string(),
             Self::Diagnostics => diagnostics::execute(project, args).to_string(),
@@ -261,7 +285,7 @@ impl Server {
             if value.is_null()
                 && matches!(
                     field.as_str(),
-                    "enabled" | "cliToolCandidates" | "excludeGeneratedFiles"
+                    "enabled" | "cliToolCandidates" | "excludeGeneratedFiles" | "additionalPaths"
                 )
             {
                 return false;
@@ -269,8 +293,13 @@ impl Server {
             match properties[*field]["type"].as_str() {
                 Some("boolean") => !value.is_boolean(),
                 Some("array") => value.as_array().is_none_or(|items| {
-                    matches!(tool, Tool::Skills | Tool::Diagnostics | Tool::Maintenance)
-                        && items.iter().any(|item| !item.is_string())
+                    matches!(
+                        tool,
+                        Tool::Skills
+                            | Tool::Diagnostics
+                            | Tool::Maintenance
+                            | Tool::ConfigureExclusions
+                    ) && items.iter().any(|item| !item.is_string())
                 }),
                 Some("integer") => !value.is_i64() && !value.is_u64(),
                 _ => !value.is_string(),

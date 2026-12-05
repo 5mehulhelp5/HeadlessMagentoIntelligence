@@ -1,8 +1,9 @@
 use std::{
+    collections::BTreeSet,
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -14,7 +15,14 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::discovery::{self, MAX_SOURCE_BYTES};
+use crate::{
+    discovery::{self, MAX_SOURCE_BYTES},
+    exclusions::{PROTECTED, Policy, Scope, resolve_scope},
+};
+
+mod refresh;
+
+use self::refresh::Refresh;
 
 const SCHEMA_VERSION: i64 = 1;
 
@@ -33,14 +41,68 @@ pub struct ModuleMatch {
     pub preferred: bool,
 }
 
+#[derive(Default)]
+struct WatchScope {
+    exclusions: Scope,
+    dependencies: BTreeSet<PathBuf>,
+    missing_directories: BTreeSet<PathBuf>,
+}
+
+impl WatchScope {
+    fn new(project: &Path, magento: &Path, policy: &Policy, vendor: &Path) -> Self {
+        let mut scope = Self {
+            exclusions: resolve_scope(project, magento, policy),
+            ..Self::default()
+        };
+        scope.track(project, &magento.join("composer.json"), false);
+        for relative in PROTECTED {
+            scope.track(project, &magento.join(relative), true);
+        }
+        scope.track(project, vendor, true);
+        scope
+    }
+
+    fn track(&mut self, project: &Path, logical: &Path, directory: bool) {
+        self.dependencies.insert(logical.to_owned());
+        let target = discovery::prospective_target(project, logical, |path, _| {
+            self.dependencies.insert(path.to_owned());
+        });
+        if let Some(target) = target {
+            if directory && !target.is_dir() {
+                self.missing_directories.insert(target.clone());
+            }
+            self.dependencies.insert(target);
+        }
+    }
+
+    fn ignores(&self, magento: &Path, state_paths: &[PathBuf], event: &Event) -> bool {
+        matches!(event.kind, EventKind::Access(_))
+            || (!event.paths.is_empty()
+                && event.paths.iter().all(|path| {
+                    state_paths.iter().any(|base| path.starts_with(base))
+                        || (self.exclusions.ignores_event(magento, path)
+                            && !self
+                                .dependencies
+                                .iter()
+                                .any(|dependency| dependency.starts_with(path))
+                            && !self
+                                .missing_directories
+                                .iter()
+                                .any(|directory| path.starts_with(directory)))
+                }))
+    }
+}
+
 pub struct Index {
     project: PathBuf,
     magento: PathBuf,
     connection: Connection,
-    dirty: Arc<AtomicBool>,
+    refresh: Arc<Mutex<Refresh>>,
     watcher: Option<notify::RecommendedWatcher>,
     watch_lost: Arc<AtomicBool>,
+    watch_scope: Arc<RwLock<Arc<WatchScope>>>,
     next_poll: Instant,
+    policy: Policy,
     _writer: File,
 }
 
@@ -74,32 +136,38 @@ impl Index {
                 .file_name()
                 .context("Index database needs a file name")?,
         );
-        let database_files = ["", "-wal", "-shm", "-journal"].map(|suffix| {
-            let mut path = database.as_os_str().to_os_string();
-            path.push(suffix);
-            PathBuf::from(path)
-        });
-        let dirty = Arc::new(AtomicBool::new(true));
-        let changed = Arc::clone(&dirty);
+        let mut state_paths = ["", "-wal", "-shm", "-journal"]
+            .map(|suffix| {
+                let mut path = database.as_os_str().to_os_string();
+                path.push(suffix);
+                PathBuf::from(path)
+            })
+            .to_vec();
+        state_paths.push(Refresh::directory(&database));
+        let refresh = Arc::new(Mutex::new(Refresh::open(&database)?));
+        let changed = Arc::clone(&refresh);
         let watch_lost = Arc::new(AtomicBool::new(false));
         let lost = Arc::clone(&watch_lost);
+        let watch_scope = Arc::new(RwLock::new(Arc::new(WatchScope::default())));
+        let scope = Arc::clone(&watch_scope);
+        let watched_root = magento.clone();
         let handler = move |event: notify::Result<Event>| {
             match event {
-                Ok(event)
-                    if !event.need_rescan()
-                        && (matches!(event.kind, EventKind::Access(_))
-                            || (!event.paths.is_empty()
-                                && event
-                                    .paths
-                                    .iter()
-                                    .all(|path| database_files.contains(path)))) =>
-                {
-                    return;
+                Ok(event) if !event.need_rescan() => {
+                    if scope
+                        .read()
+                        .is_ok_and(|scope| scope.ignores(&watched_root, &state_paths, &event))
+                    {
+                        return;
+                    }
                 }
-                Err(_) => lost.store(true, Ordering::Release),
-                _ => {}
+                Ok(_) | Err(_) => lost.store(true, Ordering::Release),
             }
-            changed.store(true, Ordering::Release);
+            // The watcher publishes pending state once per dirty period.
+            // If publication fails, the next reconciliation retries it.
+            if let Ok(mut state) = changed.lock() {
+                let _ = state.invalidate();
+            }
         };
         let watcher = notify::RecommendedWatcher::new(
             handler,
@@ -157,48 +225,109 @@ impl Index {
                 params![scope.0, scope.1],
             )?;
         }
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS index_state (
+            id INTEGER PRIMARY KEY CHECK(id = 1), exclusion_policy TEXT NOT NULL
+        );",
+        )?;
         Ok(Self {
             project,
             magento,
             connection,
-            dirty,
+            refresh,
             watcher,
             watch_lost,
+            watch_scope,
             next_poll: Instant::now(),
+            policy: Policy::default(),
             _writer: writer,
         })
     }
 
+    pub(crate) fn set_exclusion_policy(&mut self, policy: Policy) -> Result<()> {
+        if self.policy != policy {
+            self.policy = policy;
+            self.refresh
+                .lock()
+                .expect("refresh state lock")
+                .invalidate()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_committed_scope(database: &Path, fingerprint: &str) -> Result<bool> {
+        Refresh::has_committed_scope(database, fingerprint)
+    }
+
     /// Reconcile within the given time. This also handles a lost watcher event or a restart.
     pub fn refresh(&mut self, timeout: Duration) -> Result<bool> {
-        self.dirty.store(true, Ordering::Release);
+        self.refresh
+            .lock()
+            .expect("refresh state lock")
+            .invalidate()?;
         self.ensure_fresh(timeout)
     }
 
     pub(crate) fn ensure_fresh(&mut self, timeout: Duration) -> Result<bool> {
         let started = Instant::now();
-        if (self.watcher.is_none() || self.watch_lost.load(Ordering::Acquire))
-            && started >= self.next_poll
+        // A query can arrive before a rename notification is delivered.
+        // Recheck the links used by the committed scope before serving it.
+        let exclusion_links_changed = self
+            .watch_scope
+            .read()
+            .expect("watch scope lock")
+            .exclusions
+            .exclusion_links_changed();
+        if exclusion_links_changed
+            || ((self.watcher.is_none() || self.watch_lost.load(Ordering::Acquire))
+                && started >= self.next_poll)
         {
-            self.dirty.store(true, Ordering::Release);
+            self.refresh
+                .lock()
+                .expect("refresh state lock")
+                .invalidate()?;
         }
-        while self.dirty.swap(false, Ordering::AcqRel) {
+        loop {
+            let dirty = self.refresh.lock().expect("refresh state lock").start()?;
+            if !dirty {
+                return Ok(true);
+            }
             match self.reconcile(started, timeout) {
-                Ok(true) => self.next_poll = Instant::now() + Duration::from_millis(250),
+                Ok(Some(fingerprint)) => {
+                    // Publish the resolved scope only after the SQLite transaction commits.
+                    self.refresh
+                        .lock()
+                        .expect("refresh state lock")
+                        .commit(&fingerprint)?;
+                    self.next_poll = Instant::now() + Duration::from_millis(250);
+                }
                 result => {
-                    self.dirty.store(true, Ordering::Release);
-                    return result;
+                    self.refresh
+                        .lock()
+                        .expect("refresh state lock")
+                        .invalidate()?;
+                    return result.map(|_| false);
                 }
             }
         }
-        Ok(true)
     }
 
-    fn reconcile(&mut self, started: Instant, timeout: Duration) -> Result<bool> {
+    fn reconcile(&mut self, started: Instant, timeout: Duration) -> Result<Option<String>> {
         if started.elapsed() >= timeout {
-            return Ok(false);
+            return Ok(None);
         }
-        let inventory = discovery::modules(&self.project, &self.magento)?;
+        let manifest = discovery::composer_manifest(&self.project, &self.magento)?;
+        let vendor = discovery::composer_vendor_dir(&self.magento, manifest.as_deref())?;
+        let scope = Arc::new(WatchScope::new(
+            &self.project,
+            &self.magento,
+            &self.policy,
+            &vendor,
+        ));
+        // Use the same resolved policy for the watcher and this inventory.
+        *self.watch_scope.write().expect("watch scope lock") = Arc::clone(&scope);
+        let inventory =
+            discovery::modules(&self.project, &self.magento, &scope.exclusions, &vendor)?;
         let tx = self.connection.transaction()?;
         let old_paths = {
             let mut statement = tx.prepare("SELECT path FROM source")?;
@@ -213,7 +342,7 @@ impl Index {
         }
         for (path, source) in inventory {
             if started.elapsed() >= timeout {
-                return Ok(false);
+                return Ok(None);
             }
             let bytes = discovery::read_limited(&source.file, MAX_SOURCE_BYTES);
             let fingerprint = bytes
@@ -262,10 +391,17 @@ impl Index {
             }
         }
         if started.elapsed() >= timeout {
-            return Ok(false);
+            return Ok(None);
         }
+        let fingerprint = scope.exclusions.fingerprint(&self.policy)?;
+        tx.execute(
+            "INSERT INTO index_state (id, exclusion_policy) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET exclusion_policy = excluded.exclusion_policy
+             WHERE index_state.exclusion_policy != excluded.exclusion_policy",
+            [&fingerprint],
+        )?;
         tx.commit()?;
-        Ok(true)
+        Ok(Some(fingerprint))
     }
 
     /// Read matching declarations from the current committed snapshot.
@@ -328,4 +464,190 @@ pub(crate) fn acquire_lock(path: &Path) -> Result<File> {
     file.try_lock()
         .with_context(|| format!("Magento state is busy: {}", path.display()))?;
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use notify::event::{DataChange, ModifyKind, RenameMode};
+
+    use super::*;
+
+    #[test]
+    fn watcher_ignores_excluded_output_but_observes_layout_and_scope_changes() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let log_dir = root.join("var/log");
+        fs::create_dir_all(&log_dir).unwrap();
+        let manifest = log_dir.join("composer-layout.json");
+        let log = log_dir.join("system.log");
+        let source = root.join("app/code/Acme/Module/etc/module.xml");
+        let watcher = WatchScope {
+            exclusions: Policy::default().scope(&root, &root, &[]),
+            dependencies: BTreeSet::from([manifest.clone()]),
+            ..WatchScope::default()
+        };
+        let update = |path| {
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content))).add_path(path)
+        };
+        assert!(watcher.ignores(&root, &[], &update(log.clone())));
+        for path in [manifest, log_dir, source.clone()] {
+            assert!(!watcher.ignores(&root, &[], &update(path)));
+        }
+        let rename = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path(log)
+            .add_path(source);
+        assert!(!watcher.ignores(&root, &[], &rename));
+    }
+
+    #[test]
+    fn atomic_cache_renames_ignore_excluded_endpoints() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let cache = root.join("var/cache");
+        fs::create_dir_all(&cache).unwrap();
+        let watcher = WatchScope {
+            exclusions: Policy::default().scope(&root, &root, &[]),
+            ..WatchScope::default()
+        };
+        let temp = cache.join(".entry.tmp");
+        let entry = cache.join("entry");
+        let rename = |mode| Event::new(EventKind::Modify(ModifyKind::Name(mode)));
+        assert!(
+            watcher.ignores(
+                &root,
+                &[],
+                &rename(RenameMode::Both)
+                    .add_path(temp.clone())
+                    .add_path(entry.clone())
+            )
+        );
+        for (mode, path) in [
+            (RenameMode::From, temp.clone()),
+            (RenameMode::To, entry),
+            (RenameMode::Any, temp.clone()),
+        ] {
+            assert!(watcher.ignores(&root, &[], &rename(mode).add_path(path)));
+        }
+        assert!(
+            !watcher.ignores(
+                &root,
+                &[],
+                &rename(RenameMode::Both)
+                    .add_path(temp)
+                    .add_path(root.join("app/code"))
+            )
+        );
+        assert!(!watcher.ignores(&root, &[], &rename(RenameMode::Any).add_path(cache)));
+    }
+
+    #[test]
+    fn passive_reader_sees_a_pending_source_refresh_for_the_same_scope() {
+        let project = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let database = state.path().join("index.sqlite3");
+        let mut writer = Index::open(project.path(), project.path(), &database).unwrap();
+        let policy = Policy::default();
+        let fingerprint = resolve_scope(writer.root(), writer.root(), &policy)
+            .fingerprint(&policy)
+            .unwrap();
+        assert!(writer.refresh(Duration::from_secs(5)).unwrap());
+        assert!(Index::has_committed_scope(&database, &fingerprint).unwrap());
+
+        // Request reconciliation with a zero budget so the dirty state is
+        // visible without waiting for platform-specific watcher delivery.
+        assert!(!writer.refresh(Duration::ZERO).unwrap());
+        assert!(!Index::has_committed_scope(&database, &fingerprint).unwrap());
+        assert!(writer.refresh(Duration::from_secs(5)).unwrap());
+        assert!(Index::has_committed_scope(&database, &fingerprint).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watches_missing_targets_and_intermediate_aliases_inside_exclusions() {
+        use std::os::unix::fs::symlink;
+
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let cache = root.join("var/cache");
+        let files = cache.join("files");
+        let modules = cache.join("modules");
+        fs::create_dir_all(&cache).unwrap();
+        let mut watcher = WatchScope {
+            exclusions: Policy::default().scope(&root, &root, &[]),
+            ..WatchScope::default()
+        };
+        // Build the filter from the old scope, then track the dangling links.
+        // This exercises notification routing even when an exclusion covered
+        // the output before its dependency was recognized.
+        symlink("var/cache/alias/composer.json", root.join("composer.json")).unwrap();
+        symlink("files", cache.join("alias")).unwrap();
+        symlink("var/cache/modules/vendor", root.join("vendor")).unwrap();
+        watcher.track(&root, &root.join("composer.json"), false);
+        watcher.track(&root, &root.join("vendor"), true);
+
+        let create =
+            |path| Event::new(EventKind::Create(notify::event::CreateKind::Any)).add_path(path);
+        assert!(watcher.ignores(&root, &[], &create(files.join("irrelevant"))));
+        for path in [
+            cache.join("alias"),
+            files.join("composer.json"),
+            modules.clone(),
+            modules.join("vendor/acme/module/etc/module.xml"),
+        ] {
+            assert!(!watcher.ignores(&root, &[], &create(path)));
+        }
+        let scope = WatchScope::new(&root, &root, &Policy::default(), &root.join("vendor"));
+        assert!(
+            !scope
+                .exclusions
+                .ignores_event(&root, &modules.join("vendor/acme/module"))
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn warm_lookup_detects_an_exclusion_retarget_before_the_next_poll() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let project = crate::project::Project::open(&root, state.path()).unwrap();
+        let mut settings = project.load().unwrap();
+        settings.enabled = true;
+        settings.additional_excluded_paths = vec!["var/cache/selected".into()];
+        let policy = crate::exclusions::policy(&settings);
+        fs::write(
+            root.join("composer.json"),
+            r#"{"config":{"vendor-dir":"components"}}"#,
+        )
+        .unwrap();
+        for (directory, module) in [("one", "Acme_One"), ("two", "Acme_Two")] {
+            let path = root.join("components/acme").join(directory).join("etc");
+            fs::create_dir_all(&path).unwrap();
+            fs::write(
+                path.join("module.xml"),
+                format!("<config><module name=\"{module}\"/></config>"),
+            )
+            .unwrap();
+        }
+        let cache = root.join("var/cache");
+        fs::create_dir_all(&cache).unwrap();
+        symlink("../../components/acme/one", cache.join("selected")).unwrap();
+
+        let mut index = Index::open(&root, &root, &state.path().join("index.sqlite3")).unwrap();
+        // Exercise the warm path deterministically without any event delivery or scheduled poll.
+        index.watcher = None;
+        index.set_exclusion_policy(policy).unwrap();
+        let timeout = Duration::from_secs(5);
+        assert!(index.ensure_fresh(timeout).unwrap());
+        assert_eq!(index.query("Acme_", None).unwrap()[0].name, "Acme_Two");
+        index.next_poll = Instant::now() + Duration::from_secs(60);
+
+        symlink("../../components/acme/two", cache.join("next")).unwrap();
+        fs::rename(cache.join("next"), cache.join("selected")).unwrap();
+        assert!(index.ensure_fresh(timeout).unwrap());
+        let matches = index.query("Acme_", None).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].name, "Acme_One");
+    }
 }

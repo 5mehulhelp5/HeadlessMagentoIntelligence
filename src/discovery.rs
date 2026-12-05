@@ -10,6 +10,8 @@ use anyhow::{Context, Result, ensure};
 use roxmltree::{Document, ParsingOptions};
 use serde_json::Value;
 
+use crate::exclusions::Scope;
+
 pub(crate) const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -53,7 +55,7 @@ pub(crate) fn resolve_root(project: &Path, path: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-fn source_target(project: &Path, magento: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
+fn confined_target(project: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
     let target = match path.canonicalize() {
         Ok(target) => target,
         Err(error)
@@ -64,7 +66,83 @@ fn source_target(project: &Path, magento: &Path, path: &Path) -> io::Result<Opti
         }
         Err(error) => return Err(error),
     };
-    if !target.starts_with(project) || !path.starts_with(project) {
+    Ok((target.starts_with(project) && path.starts_with(project)).then_some(target))
+}
+
+/// Resolve an alias inside the project even when its target is absent.
+/// Report the in-project links that affect the result.
+pub(crate) fn prospective_target(
+    project: &Path,
+    path: &Path,
+    mut on_link: impl FnMut(&Path, &Path),
+) -> Option<PathBuf> {
+    let relative = path.strip_prefix(project).ok()?;
+    let mut pending = reversed_components(relative);
+    let mut current = project.to_owned();
+    let mut links = 0;
+    while let Some(part) = pending.pop() {
+        if part == ".." {
+            // A relative target can leave and reenter the same checkout.
+            current.pop();
+            continue;
+        }
+        current.push(part);
+        if let Ok(target) = current.read_link() {
+            if current.starts_with(project) {
+                on_link(&current, &target);
+            }
+            links += 1;
+            if links > 40 {
+                return None;
+            }
+            if target.is_absolute() {
+                if let Ok(relative) = target.strip_prefix(project) {
+                    current = project.to_owned();
+                    pending.extend(reversed_components(relative));
+                } else {
+                    // Absolute aliases can spell an in-project path through a
+                    // symlink above the checkout, such as /var on macOS.
+                    let (base, canonical) = target.ancestors().find_map(|base| {
+                        base.canonicalize()
+                            .ok()
+                            .filter(|path| path.starts_with(project))
+                            .map(|canonical| (base, canonical))
+                    })?;
+                    current = canonical;
+                    pending.extend(reversed_components(target.strip_prefix(base).ok()?));
+                }
+            } else {
+                current.pop();
+                pending.extend(reversed_components(&target));
+            }
+        }
+    }
+    current.starts_with(project).then_some(current)
+}
+
+fn reversed_components(path: &Path) -> Vec<std::ffi::OsString> {
+    path.components()
+        .rev()
+        .filter(|component| matches!(component, Component::Normal(_) | Component::ParentDir))
+        .map(|component| component.as_os_str().to_owned())
+        .collect()
+}
+
+pub(crate) fn composer_manifest(project: &Path, magento: &Path) -> io::Result<Option<PathBuf>> {
+    // Layout metadata can live in an excluded directory through a project symlink.
+    Ok(confined_target(project, &magento.join("composer.json"))?.filter(|path| path.is_file()))
+}
+
+fn source_target(
+    project: &Path,
+    magento: &Path,
+    path: &Path,
+    scope: &Scope,
+) -> io::Result<Option<PathBuf>> {
+    let Some(target) = confined_target(project, path)? else {
+        return Ok(None);
+    };
+    if scope.excludes(magento, path, &target) {
         return Ok(None);
     }
     let excluded = [
@@ -81,9 +159,14 @@ fn source_target(project: &Path, magento: &Path, path: &Path) -> io::Result<Opti
     .then_some(target))
 }
 
-fn packages(project: &Path, magento: &Path, root: &Path) -> Result<Vec<PathBuf>> {
-    fn directories(project: &Path, magento: &Path, path: &Path) -> io::Result<Vec<PathBuf>> {
-        let Some(target) = source_target(project, magento, path)? else {
+fn packages(project: &Path, magento: &Path, root: &Path, scope: &Scope) -> Result<Vec<PathBuf>> {
+    fn directories(
+        project: &Path,
+        magento: &Path,
+        path: &Path,
+        scope: &Scope,
+    ) -> io::Result<Vec<PathBuf>> {
+        let Some(target) = source_target(project, magento, path, scope)? else {
             return Ok(Vec::new());
         };
         if !target.is_dir() {
@@ -92,7 +175,8 @@ fn packages(project: &Path, magento: &Path, root: &Path) -> Result<Vec<PathBuf>>
         let mut paths = Vec::new();
         for entry in fs::read_dir(target)? {
             let child = path.join(entry?.file_name());
-            if source_target(project, magento, &child)?.is_some_and(|target| target.is_dir()) {
+            if source_target(project, magento, &child, scope)?.is_some_and(|target| target.is_dir())
+            {
                 paths.push(child);
             }
         }
@@ -100,17 +184,16 @@ fn packages(project: &Path, magento: &Path, root: &Path) -> Result<Vec<PathBuf>>
     }
 
     let mut modules = Vec::new();
-    for vendor in directories(project, magento, root)? {
-        modules.extend(directories(project, magento, &vendor)?);
+    for vendor in directories(project, magento, root, scope)? {
+        modules.extend(directories(project, magento, &vendor, scope)?);
     }
     Ok(modules)
 }
 
-pub(crate) fn modules(project: &Path, magento: &Path) -> Result<BTreeMap<String, Source>> {
-    let manifest = magento.join("composer.json");
-    let composer = match source_target(project, magento, &manifest)? {
-        Some(target) if target.is_file() => {
-            let bytes = read_limited(&target, MAX_SOURCE_BYTES)?;
+pub(crate) fn composer_vendor_dir(magento: &Path, manifest: Option<&Path>) -> Result<PathBuf> {
+    let composer = match manifest {
+        Some(target) => {
+            let bytes = read_limited(target, MAX_SOURCE_BYTES)?;
             serde_json::from_slice::<Value>(&bytes).ok()
         }
         _ => None,
@@ -133,25 +216,34 @@ pub(crate) fn modules(project: &Path, magento: &Path) -> Result<BTreeMap<String,
         "Composer vendor-dir must point to a source directory inside the Magento root."
     );
 
+    Ok(magento.join(vendor))
+}
+
+pub(crate) fn modules(
+    project: &Path,
+    magento: &Path,
+    scope: &Scope,
+    vendor_dir: &Path,
+) -> Result<BTreeMap<String, Source>> {
     let mut roots = BTreeMap::from([(magento.to_owned(), magento == project)]);
-    for root in packages(project, magento, &magento.join(vendor))? {
+    for root in packages(project, magento, vendor_dir, scope)? {
         roots.insert(root, false);
     }
-    for root in packages(project, magento, &magento.join("app/code"))? {
+    for root in packages(project, magento, &magento.join("app/code"), scope)? {
         roots.insert(root, true);
     }
     let mut files = BTreeMap::new();
     for (root, editable) in roots {
         let etc = root.join("etc");
         let file = etc.join("module.xml");
-        let Some(target) = source_target(project, magento, &file)? else {
+        let Some(target) = source_target(project, magento, &file, scope)? else {
             continue;
         };
         if !target.is_file() {
             continue;
         }
         let view = root.join("view");
-        let view = source_target(project, magento, &view)?
+        let view = source_target(project, magento, &view, scope)?
             .filter(|path| path.is_dir())
             .map(|_| relative(project, &view))
             .transpose()?;
