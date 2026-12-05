@@ -5,9 +5,8 @@ use std::{
 };
 
 use anyhow::Result;
-use sha2::{Digest, Sha256};
 
-use crate::{discovery::read_limited, exclusions::Policy};
+use crate::discovery::read_limited;
 
 pub(super) struct Refresh {
     path: PathBuf,
@@ -48,10 +47,10 @@ impl Refresh {
         Ok(std::mem::take(&mut self.dirty))
     }
 
-    pub(super) fn commit(&mut self, policy: &Policy) -> Result<()> {
+    pub(super) fn commit(&mut self, fingerprint: &str) -> Result<()> {
         // A notification received during the scan keeps the snapshot pending.
         if !self.dirty {
-            let committed = self.publish(fingerprint(policy)?.as_bytes());
+            let committed = self.publish(fingerprint.as_bytes());
             if committed.is_err() {
                 self.dirty = true;
             }
@@ -61,12 +60,12 @@ impl Refresh {
         Ok(())
     }
 
-    pub(super) fn has_committed_policy(database: &Path, policy: &Policy) -> Result<bool> {
+    pub(super) fn has_committed_scope(database: &Path, fingerprint: &str) -> Result<bool> {
         if !database.is_file() {
             return Ok(false);
         }
         match read_limited(&Self::directory(database).join("state"), 64) {
-            Ok(state) => Ok(state == fingerprint(policy)?.as_bytes()),
+            Ok(state) => Ok(state == fingerprint.as_bytes()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error.into()),
         }
@@ -82,8 +81,4 @@ impl Refresh {
         file.persist(&self.path)?;
         Ok(())
     }
-}
-
-fn fingerprint(policy: &Policy) -> Result<String> {
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(policy)?)))
 }

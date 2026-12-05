@@ -1,9 +1,11 @@
+use anyhow::Result;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::discovery::prospective_target;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -72,6 +74,17 @@ impl Policy {
         let mut seen = BTreeSet::new();
         let mut add = |scope: &mut Scope, path: PathBuf, relative: &str, reason, cache| {
             if seen.insert(path.clone()) {
+                // A rule can be nested in another excluded directory. Watch
+                // its logical path and the aliases used to resolve it anyway.
+                scope.track_path(project, &path);
+                if let Some(target) = prospective_target(project, &path, |link, target| {
+                    scope.track_path(project, link);
+                    scope
+                        .link_targets
+                        .insert(link.to_owned(), target.to_owned());
+                }) {
+                    scope.track_path(project, &target);
+                }
                 match validate(project, magento, &protected, &path, cache) {
                     Ok((canonical, exists)) => scope.entries.push(Entry {
                         path,
@@ -125,6 +138,8 @@ impl Policy {
 pub(crate) struct Scope {
     active: bool,
     protected: Vec<(&'static str, PathBuf)>,
+    watch_paths: BTreeSet<PathBuf>,
+    link_targets: BTreeMap<PathBuf, PathBuf>,
     pub(super) entries: Vec<Entry>,
     pub(super) skipped: Vec<Skipped>,
 }
@@ -161,10 +176,41 @@ impl Scope {
             }))
     }
 
+    pub(crate) fn fingerprint(&self, policy: &Policy) -> Result<String> {
+        let mut hash = Sha256::new();
+        hash.update(b"magento-index-exclusion-scope-v1\0");
+        hash.update(serde_json::to_vec(policy)?);
+        hash.update((self.entries.len() as u64).to_le_bytes());
+        for entry in &self.entries {
+            hash_path(&mut hash, &entry.path);
+            hash_path(&mut hash, &entry.canonical);
+        }
+        hash.update((self.protected.len() as u64).to_le_bytes());
+        for (_, path) in &self.protected {
+            hash_path(&mut hash, path);
+        }
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
+    fn track_path(&mut self, project: &Path, path: &Path) {
+        self.watch_paths.extend(
+            path.ancestors()
+                .take_while(|ancestor| ancestor.starts_with(project))
+                .map(Path::to_owned),
+        );
+    }
+
+    pub(crate) fn exclusion_links_changed(&self) -> bool {
+        self.link_targets
+            .iter()
+            .any(|(link, target)| !link.read_link().is_ok_and(|current| current == *target))
+    }
+
     /// Keep events on the rule itself visible so creating or replacing a
     /// directory or a symlink can change the next scope.
     pub(crate) fn ignores_event(&self, magento: &Path, path: &Path) -> bool {
         self.active
+            && !self.watch_paths.contains(path)
             && (self.entries.iter().any(|entry| {
                 (path != entry.path && path.starts_with(&entry.path))
                     || (path != entry.canonical && path.starts_with(&entry.canonical))
@@ -186,6 +232,12 @@ impl Scope {
                         .is_ok_and(|metadata| metadata.is_dir())
             })
     }
+}
+
+fn hash_path(hash: &mut Sha256, path: &Path) {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    hash.update((bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
 }
 
 pub(super) fn normalize(raw: &str) -> Result<String, &'static str> {
@@ -213,7 +265,7 @@ fn protected_paths(project: &Path, magento: &Path) -> Vec<(&'static str, PathBuf
     let mut paths = Vec::new();
     for &directory in PROTECTED {
         let logical = magento.join(directory);
-        if let Some(canonical) = prospective_target(project, &logical, |_| {})
+        if let Some(canonical) = prospective_target(project, &logical, |_, _| {})
             && canonical != logical
         {
             paths.push((directory, canonical));
@@ -394,4 +446,33 @@ pub(super) fn cache_directories(project: &Path, magento: &Path) -> (Vec<String>,
         }
     }
     (caches.into_iter().collect(), skipped)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn changes_to_intermediate_exclusion_links_remain_visible_inside_output() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let output = root.join("var/cache");
+        let target = root.join("components/acme/one");
+        fs::create_dir_all(&output).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        let selected = output.join("selected");
+        let route = output.join("route");
+        symlink("route", &selected).unwrap();
+        symlink(&target, &route).unwrap();
+        let policy = Policy {
+            active: true,
+            additional: vec!["var/cache/selected".into()],
+        };
+        let scope = policy.scope(&root, &root, &[]);
+        assert!(scope.ignores_event(&root, &output.join("unrelated")));
+        assert!(!scope.ignores_event(&root, &selected));
+        assert!(!scope.ignores_event(&root, &route));
+    }
 }

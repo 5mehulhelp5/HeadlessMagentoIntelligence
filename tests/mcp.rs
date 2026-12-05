@@ -3324,9 +3324,70 @@ mod exclusions {
         );
         fs::remove_dir(project.path().join(".runtime")).unwrap();
         write_file(project.path(), ".runtime", "now a file");
+        let status = editor.call(STATUS, json!({}));
+        assert!(status.contains("Effective Excluded Paths (9):"), "{status}");
+        assert!(
+            status.contains("Managed Exclusions: 10 folder URL(s)"),
+            "{status}"
+        );
         let reset = editor.call(CONFIGURE, json!({"action":"reset"}));
         assert!(reset.contains("Removed managed exclusions: 10"), "{reset}");
         assert!(reset.contains("/.runtime"), "{reset}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retargeted_exclusion_is_pending_even_after_a_configuration_only_refresh() {
+        use std::os::unix::fs::symlink;
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_file(
+            root,
+            "src/composer.json",
+            r#"{"config":{"vendor-dir":"components"}}"#,
+        );
+        write_module(root, "src/components/acme/one", "Acme_One");
+        write_module(root, "src/components/acme/two", "Acme_Two");
+        let cache = root.join("src/var/cache");
+        fs::create_dir_all(&cache).unwrap();
+        symlink("route", cache.join("selected")).unwrap();
+        symlink("../../components/acme/one", cache.join("route")).unwrap();
+
+        let mut editor = Mcp::start(root, state.path());
+        editor.initialize();
+        assert_eq!(editor.configure()["status"], "ok");
+        let applied = editor.call(
+            CONFIGURE,
+            json!({"additionalPaths":["src/var/cache/selected"]}),
+        );
+        assert!(applied.contains("Pending index refresh: no"), "{applied}");
+        assert!(
+            editor
+                .call(STATUS, json!({}))
+                .contains("Pending index refresh: no")
+        );
+
+        let retarget = |target| {
+            symlink(target, cache.join("next")).unwrap();
+            fs::rename(cache.join("next"), cache.join("route")).unwrap();
+        };
+        retarget("../../components/acme/two");
+        let status = editor.call(STATUS, json!({}));
+        assert!(status.contains("Pending index refresh: yes"), "{status}");
+        let mut inspector = Mcp::start(root, state.path());
+        inspector.initialize();
+        assert_eq!(inspector.module("Acme_Two")["status"], "no_matches");
+        assert_eq!(inspector.module("Acme_One")["total"], 1);
+        assert!(
+            editor
+                .call(STATUS, json!({}))
+                .contains("Pending index refresh: no")
+        );
+
+        retarget("../../components/acme/one");
+        assert_eq!(inspector.module("Acme_Two")["total"], 1);
+        assert_eq!(inspector.module("Acme_One")["status"], "no_matches");
     }
 
     #[cfg(unix)]
@@ -3369,6 +3430,33 @@ mod exclusions {
             "{read_only}"
         );
         assert_eq!(after, before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn both_relative_spellings_protect_the_in_project_vendor_target() {
+        use std::os::unix::fs::symlink;
+        let fixture = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = fixture.path().join("shop");
+        write_module(&root, "packages/acme/module", "Acme_Vendor");
+        let mut server = Mcp::start(&root, state.path());
+        server.initialize();
+        let configured = server.json(
+            "configure_magento_project",
+            json!({"action":"configure","magentoPath":".","enabled":true}),
+        );
+        assert_eq!(configured["status"], "ok");
+        for target in ["packages", "../shop/packages"] {
+            symlink(target, root.join("vendor")).unwrap();
+            let applied = server.call(CONFIGURE, json!({"additionalPaths":["packages"]}));
+            assert!(
+                applied.contains("Matches protected source directory: vendor"),
+                "{target}: {applied}"
+            );
+            assert_eq!(server.module("Acme_Vendor")["total"], 1, "{target}");
+            fs::remove_file(root.join("vendor")).unwrap();
+        }
     }
 
     #[cfg(unix)]

@@ -69,12 +69,12 @@ fn confined_target(project: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
     Ok((target.starts_with(project) && path.starts_with(project)).then_some(target))
 }
 
-/// Follow in-project aliases even when the last component does not exist yet.
-/// Report each link so future edits to an intermediate alias invalidate discovery.
+/// Resolve an alias inside the project even when its target is absent.
+/// Report the in-project links that affect the result.
 pub(crate) fn prospective_target(
     project: &Path,
     path: &Path,
-    mut on_link: impl FnMut(&Path),
+    mut on_link: impl FnMut(&Path, &Path),
 ) -> Option<PathBuf> {
     let relative = path.strip_prefix(project).ok()?;
     let mut pending = reversed_components(relative);
@@ -82,15 +82,15 @@ pub(crate) fn prospective_target(
     let mut links = 0;
     while let Some(part) = pending.pop() {
         if part == ".." {
-            if current == project {
-                return None;
-            }
+            // A relative target can leave and reenter the same checkout.
             current.pop();
             continue;
         }
         current.push(part);
         if let Ok(target) = current.read_link() {
-            on_link(&current);
+            if current.starts_with(project) {
+                on_link(&current, &target);
+            }
             links += 1;
             if links > 40 {
                 return None;
@@ -117,7 +117,7 @@ pub(crate) fn prospective_target(
             }
         }
     }
-    Some(current)
+    current.starts_with(project).then_some(current)
 }
 
 fn reversed_components(path: &Path) -> Vec<std::ffi::OsString> {

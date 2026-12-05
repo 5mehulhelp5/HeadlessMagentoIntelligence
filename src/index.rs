@@ -64,7 +64,7 @@ impl WatchScope {
 
     fn track(&mut self, project: &Path, logical: &Path, directory: bool) {
         self.dependencies.insert(logical.to_owned());
-        let target = discovery::prospective_target(project, logical, |path| {
+        let target = discovery::prospective_target(project, logical, |path, _| {
             self.dependencies.insert(path.to_owned());
         });
         if let Some(target) = target {
@@ -255,8 +255,8 @@ impl Index {
         Ok(())
     }
 
-    pub(crate) fn has_committed_policy(database: &Path, policy: &Policy) -> Result<bool> {
-        Refresh::has_committed_policy(database, policy)
+    pub(crate) fn has_committed_scope(database: &Path, fingerprint: &str) -> Result<bool> {
+        Refresh::has_committed_scope(database, fingerprint)
     }
 
     /// Reconcile within the given time. This also handles a lost watcher event or a restart.
@@ -270,8 +270,17 @@ impl Index {
 
     pub(crate) fn ensure_fresh(&mut self, timeout: Duration) -> Result<bool> {
         let started = Instant::now();
-        if (self.watcher.is_none() || self.watch_lost.load(Ordering::Acquire))
-            && started >= self.next_poll
+        // A query can arrive before a rename notification is delivered.
+        // Recheck the links used by the committed scope before serving it.
+        let exclusion_links_changed = self
+            .watch_scope
+            .read()
+            .expect("watch scope lock")
+            .exclusions
+            .exclusion_links_changed();
+        if exclusion_links_changed
+            || ((self.watcher.is_none() || self.watch_lost.load(Ordering::Acquire))
+                && started >= self.next_poll)
         {
             self.refresh
                 .lock()
@@ -284,12 +293,12 @@ impl Index {
                 return Ok(true);
             }
             match self.reconcile(started, timeout) {
-                Ok(true) => {
-                    // Publish readiness only after the SQLite transaction commits.
+                Ok(Some(fingerprint)) => {
+                    // Publish the resolved scope only after the SQLite transaction commits.
                     self.refresh
                         .lock()
                         .expect("refresh state lock")
-                        .commit(&self.policy)?;
+                        .commit(&fingerprint)?;
                     self.next_poll = Instant::now() + Duration::from_millis(250);
                 }
                 result => {
@@ -297,15 +306,15 @@ impl Index {
                         .lock()
                         .expect("refresh state lock")
                         .invalidate()?;
-                    return result;
+                    return result.map(|_| false);
                 }
             }
         }
     }
 
-    fn reconcile(&mut self, started: Instant, timeout: Duration) -> Result<bool> {
+    fn reconcile(&mut self, started: Instant, timeout: Duration) -> Result<Option<String>> {
         if started.elapsed() >= timeout {
-            return Ok(false);
+            return Ok(None);
         }
         let manifest = discovery::composer_manifest(&self.project, &self.magento)?;
         let vendor = discovery::composer_vendor_dir(&self.magento, manifest.as_deref())?;
@@ -333,7 +342,7 @@ impl Index {
         }
         for (path, source) in inventory {
             if started.elapsed() >= timeout {
-                return Ok(false);
+                return Ok(None);
             }
             let bytes = discovery::read_limited(&source.file, MAX_SOURCE_BYTES);
             let fingerprint = bytes
@@ -382,16 +391,17 @@ impl Index {
             }
         }
         if started.elapsed() >= timeout {
-            return Ok(false);
+            return Ok(None);
         }
+        let fingerprint = scope.exclusions.fingerprint(&self.policy)?;
         tx.execute(
             "INSERT INTO index_state (id, exclusion_policy) VALUES (1, ?1)
              ON CONFLICT(id) DO UPDATE SET exclusion_policy = excluded.exclusion_policy
              WHERE index_state.exclusion_policy != excluded.exclusion_policy",
-            [serde_json::to_string(&self.policy)?],
+            [&fingerprint],
         )?;
         tx.commit()?;
-        Ok(true)
+        Ok(Some(fingerprint))
     }
 
     /// Read matching declarations from the current committed snapshot.
@@ -531,21 +541,24 @@ mod tests {
     }
 
     #[test]
-    fn passive_reader_sees_a_pending_source_refresh_for_the_same_policy() {
+    fn passive_reader_sees_a_pending_source_refresh_for_the_same_scope() {
         let project = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
         let database = state.path().join("index.sqlite3");
         let mut writer = Index::open(project.path(), project.path(), &database).unwrap();
         let policy = Policy::default();
+        let fingerprint = resolve_scope(writer.root(), writer.root(), &policy)
+            .fingerprint(&policy)
+            .unwrap();
         assert!(writer.refresh(Duration::from_secs(5)).unwrap());
-        assert!(Index::has_committed_policy(&database, &policy).unwrap());
+        assert!(Index::has_committed_scope(&database, &fingerprint).unwrap());
 
         // Request reconciliation with a zero budget so the dirty state is
         // visible without waiting for platform-specific watcher delivery.
         assert!(!writer.refresh(Duration::ZERO).unwrap());
-        assert!(!Index::has_committed_policy(&database, &policy).unwrap());
+        assert!(!Index::has_committed_scope(&database, &fingerprint).unwrap());
         assert!(writer.refresh(Duration::from_secs(5)).unwrap());
-        assert!(Index::has_committed_policy(&database, &policy).unwrap());
+        assert!(Index::has_committed_scope(&database, &fingerprint).unwrap());
     }
 
     #[cfg(unix)]
@@ -589,5 +602,52 @@ mod tests {
                 .exclusions
                 .ignores_event(&root, &modules.join("vendor/acme/module"))
         );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn warm_lookup_detects_an_exclusion_retarget_before_the_next_poll() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let project = crate::project::Project::open(&root, state.path()).unwrap();
+        let mut settings = project.load().unwrap();
+        settings.enabled = true;
+        settings.additional_excluded_paths = vec!["var/cache/selected".into()];
+        let policy = crate::exclusions::policy(&settings);
+        fs::write(
+            root.join("composer.json"),
+            r#"{"config":{"vendor-dir":"components"}}"#,
+        )
+        .unwrap();
+        for (directory, module) in [("one", "Acme_One"), ("two", "Acme_Two")] {
+            let path = root.join("components/acme").join(directory).join("etc");
+            fs::create_dir_all(&path).unwrap();
+            fs::write(
+                path.join("module.xml"),
+                format!("<config><module name=\"{module}\"/></config>"),
+            )
+            .unwrap();
+        }
+        let cache = root.join("var/cache");
+        fs::create_dir_all(&cache).unwrap();
+        symlink("../../components/acme/one", cache.join("selected")).unwrap();
+
+        let mut index = Index::open(&root, &root, &state.path().join("index.sqlite3")).unwrap();
+        // Exercise the warm path deterministically without any event delivery or scheduled poll.
+        index.watcher = None;
+        index.set_exclusion_policy(policy).unwrap();
+        let timeout = Duration::from_secs(5);
+        assert!(index.ensure_fresh(timeout).unwrap());
+        assert_eq!(index.query("Acme_", None).unwrap()[0].name, "Acme_Two");
+        index.next_poll = Instant::now() + Duration::from_secs(60);
+
+        symlink("../../components/acme/two", cache.join("next")).unwrap();
+        fs::rename(cache.join("next"), cache.join("selected")).unwrap();
+        assert!(index.ensure_fresh(timeout).unwrap());
+        let matches = index.query("Acme_", None).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].name, "Acme_One");
     }
 }

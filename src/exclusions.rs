@@ -125,12 +125,14 @@ pub(crate) fn status(project: &Project) -> String {
     lines.push(String::new());
     lines.push(format!(
         "Managed Exclusions: {} folder URL(s)",
-        scope.entries.len()
+        managed_paths(&scope, &settings).len()
     ));
     let refresh_pending = settings.enabled
         && !project
             .index_database(&root)
-            .and_then(|database| Index::has_committed_policy(&database, &policy))
+            .and_then(|database| {
+                Index::has_committed_scope(&database, &scope.fingerprint(&policy)?)
+            })
             .unwrap_or(false);
     lines.push(pending_line(refresh_pending));
     lines.join("\n")
@@ -204,16 +206,7 @@ pub(crate) fn configure(project: &mut Project, args: &Value, cancelled: &Cancell
     let mut proposed = plan(project, root.as_deref(), &proposed_policy, &caches);
     proposed.skipped.extend(cache_skipped);
     proposed.skipped.extend(skipped);
-    let mut current_paths = current
-        .entries
-        .iter()
-        .map(|entry| entry.path.as_path())
-        .collect::<Vec<_>>();
-    for path in &before.managed_exclusion_paths {
-        if !current_paths.contains(&path.as_path()) {
-            current_paths.push(path.as_path());
-        }
-    }
+    let current_paths = managed_paths(&current, &before);
     let changes = Delta::new(&current_paths, &proposed);
     if preview {
         return format_preview(&after, &proposed, &changes);
@@ -291,6 +284,20 @@ fn refresh(
         project.index = None;
     }
     result
+}
+
+fn managed_paths<'a>(scope: &'a Scope, settings: &'a Settings) -> Vec<&'a Path> {
+    let mut paths = scope
+        .entries
+        .iter()
+        .map(|entry| entry.path.as_path())
+        .collect::<Vec<_>>();
+    for path in &settings.managed_exclusion_paths {
+        if !paths.contains(&path.as_path()) {
+            paths.push(path.as_path());
+        }
+    }
+    paths
 }
 
 struct Delta<'a> {
