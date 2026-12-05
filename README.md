@@ -13,7 +13,7 @@ I started this project for my own Magento work. It's a work in progress, and if 
 
 ## Rust preview
 
-The Rust preview serves `magento_inspect` with `module`, `module_dependencies`, `di_config`, and `observers_for_event`, `magento_diagnostics`, `configure_magento_project`, `get_magento_root_path`, `get_magento_indexing_exclusions`, `configure_magento_indexing_exclusions`, `describe_magento_cli_environment`, `magento_intelligence`, `magento_magerun`, `magento_maintenance`, and `magento_skills` over MCP stdio. Inspection queries use an SQLite index.
+The Rust preview serves `magento_inspect` with `module`, `module_dependencies`, `di_config`, `observers_for_event`, and `layout_entities`, `magento_diagnostics`, `configure_magento_project`, `get_magento_root_path`, `get_magento_indexing_exclusions`, `configure_magento_indexing_exclusions`, `describe_magento_cli_environment`, `magento_intelligence`, `magento_magerun`, `magento_maintenance`, and `magento_skills` over MCP stdio. Inspection queries use an SQLite index.
 
 Build with Rust 1.89 or newer.
 
@@ -33,6 +33,8 @@ Use `magento_inspect` with `queryType: "module_dependencies"` and `parametersJso
 Use `di_config` with `parametersJson: "{\"className\":\"Magento\\\\Catalog\\\\Model\\\\Product\",\"format\":\"json\"}"` to look up declared preferences, types, argument names, virtual types, and plugins. The query searches `app/etc/di.xml` and global and area `di.xml` files in the configured module roots. Filter JSON results by module, area, or path.
 
 Use `observers_for_event` with `parametersJson: "{\"eventName\":\"catalog_product_save_after\",\"effectiveArea\":\"frontend\",\"format\":\"json\"}"` to see which observer declarations apply in an area. Skip `effectiveArea` to list declarations. The query reads the module order from the literal array in `app/etc/config.php` and reports candidates with incomplete coverage when that order is unavailable.
+
+Use `layout_entities` with `parametersJson: "{\"name\":\"catalog_product_view\",\"area\":\"frontend\",\"format\":\"json\"}"` to find layout handles, block declarations, and container declarations. The index searches module and theme layout files, including overrides targeting base layouts and parent themes. For Composer themes, a literal registration in `registration.php` supplies the area, with the package directory name as a fallback.
 
 Call `magento_skills` with `{"agentTarget":"agents"}` to check installed bundles, or with `{"mode":"install","skills":["magento-inspect"],"agentTarget":"agents"}` to install a selected bundle. The tool works before Magento setup and installs into the checkout's `.agents/skills/` folder for that target. The guides are based on Magento's `2026.3.7-alpha-2` release. [Bundled skill attribution](skills/COPYING.txt) · [OSL-3.0 license](skills/LICENSE.txt)
 

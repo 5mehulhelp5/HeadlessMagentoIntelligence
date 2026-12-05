@@ -1709,7 +1709,7 @@ fn stdio_configures_nested_checkout_and_observes_saved_changes() {
     let unported = server.json(
         "magento_inspect",
         json!({
-            "mode":"query","queryType":"layout_entities","parametersJson":"{\"format\":\"json\"}"
+            "mode":"query","queryType":"ui_component","parametersJson":"{\"format\":\"json\"}"
         }),
     );
     assert_eq!(unported["status"], "unavailable");
@@ -5101,5 +5101,532 @@ mod di {
             |reply| reply["status"] == "partial",
         );
         assert_eq!(partial["incompleteSources"], json!([PRIMARY]));
+    }
+}
+
+mod layout {
+    use super::*;
+
+    const CATALOG: &str = "src/vendor/magento/module-catalog";
+    const CATALOG_LAYOUT: &str =
+        "src/vendor/magento/module-catalog/view/frontend/layout/test_index_index.xml";
+    const CATALOG_SECOND: &str =
+        "src/vendor/magento/module-catalog/view/frontend/layout/test_index_index2.xml";
+    const THEME: &str = "src/app/design/frontend/Acme/luma/Magento_Checkout";
+    const BASE_OVERRIDE: &str =
+        "src/app/design/frontend/Acme/luma/Magento_Checkout/layout/override/base/acme_checkout.xml";
+    const PARENT_OVERRIDE: &str = "src/app/design/frontend/Acme/luma/Magento_Checkout/layout/override/theme/Magento/luma/acme_checkout.xml";
+
+    fn tool(server: &mut Mcp, params: Value) -> String {
+        server.call(
+            "magento_inspect",
+            json!({
+                "mode":"query","queryType":"layout","parametersJson":params.to_string()
+            }),
+        )
+    }
+
+    fn query(server: &mut Mcp, name: &str, options: Value) -> Value {
+        let mut params = json!({"name":name,"format":"json"});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        serde_json::from_str(&tool(server, params)).unwrap()
+    }
+
+    fn start(project: &TempDir, state: &TempDir) -> Mcp {
+        let mut server = Mcp::start(project.path(), state.path());
+        server.initialize();
+        assert_eq!(server.configure()["status"], "ok");
+        server
+    }
+
+    #[test]
+    fn replays_shared_module_layout_fixture_in_text_and_json() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, CATALOG, "Magento_Catalog");
+        let body = r#"<?xml version="1.0"?>
+
+<page xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="urn:magento:framework:View/Layout/etc/page_configuration.xsd">
+    <body>
+        <container name="test_index_index_container">
+            <block name="test_index_index_block"/>
+        </container>
+        <container name="test_index_index_container2">
+            <block name="test_index_index_block2"/>
+        </container>
+    </body>
+</page>"#;
+        write_file(root, CATALOG_LAYOUT, body);
+        write_file(root, CATALOG_SECOND, "<page><body/></page>");
+        let mut server = start(&project, &state);
+        assert!(
+            server
+                .call("magento_inspect", json!({"mode":"help"}))
+                .contains("- `layout_entities`:")
+        );
+        assert!(
+            server
+                .call(
+                    "magento_inspect",
+                    json!({"mode":"detailed_schema","queryType":"layout"})
+                )
+                .contains("Required: name")
+        );
+        assert!(!state.path().join("index-v1").exists());
+
+        let reply = query(&mut server, "test_index", json!({"limit":100}));
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(reply["complete"], true);
+        let rows = reply["records"].as_array().unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["kind"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "layout_handle",
+                "layout_handle",
+                "block",
+                "block",
+                "container",
+                "container"
+            ]
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row["area"] == "frontend" && row["module"] == "Magento_Catalog")
+        );
+        assert_eq!(
+            rows[0],
+            json!({"kind":"layout_handle","key":"test_index_index","name":"test_index_index",
+            "path":CATALOG_LAYOUT,"line":null,"module":"Magento_Catalog","area":"frontend"})
+        );
+        assert_eq!(rows[1]["path"], CATALOG_SECOND);
+        assert_eq!(
+            rows[3],
+            json!({"kind":"block","key":"test_index_index_block2","name":"test_index_index_block2",
+            "path":CATALOG_LAYOUT,"line":9,"module":"Magento_Catalog","area":"frontend","class":null,"template":null})
+        );
+        assert_eq!(
+            rows[5],
+            json!({"kind":"container","key":"test_index_index_container2","name":"test_index_index_container2",
+            "path":CATALOG_LAYOUT,"line":8,"module":"Magento_Catalog","area":"frontend","htmlTag":null,"htmlClass":null})
+        );
+        let text = tool(&mut server, json!({"name":"test_index_index_block2"}));
+        assert_eq!(
+            text,
+            format!(
+                "Layout entities for \"test_index_index_block2\"\n\nblocks\ntest_index_index_block2 -> {CATALOG_LAYOUT} class=- template=-"
+            )
+        );
+        assert_eq!(
+            query(&mut server, "test_index", json!({"area":"adminhtml"}))["status"],
+            "no_matches"
+        );
+        assert_eq!(
+            tool(&mut server, json!({"name":"missing"})),
+            "No layout handles, blocks, or containers matched \"missing\"."
+        );
+    }
+
+    #[test]
+    fn returns_theme_overrides_in_their_source_area_and_keeps_duplicate_declarations() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, "src", "Acme_Root");
+        let page = r#"<page>
+    <body><container name="acme_checkout.container" htmlTag="section" htmlClass="checkout wide"><block name="acme_checkout.block" class="Acme\Checkout\Block" template="Magento_Checkout::summary.phtml"/></container></body>
+</page>"#;
+        for path in [BASE_OVERRIDE, PARENT_OVERRIDE] {
+            write_file(root, path, page);
+        }
+        for suffix in [
+            "other/base/acme_checkout.xml",
+            "override/theme/Magento/acme_checkout.xml",
+            "override/base/extra/acme_checkout.xml",
+        ] {
+            write_file(root, &format!("{THEME}/layout/{suffix}"), page);
+        }
+        let direct = format!("{THEME}/page_layout/summary.xml");
+        write_file(
+            root,
+            &direct,
+            r#"<layout><referenceContainer name="lookalike" remove="true"><block name="repeat" template="One.phtml"/><block name="repeat" template="Two.phtml"/></referenceContainer><referenceBlock name="lookalike"/><container name="lookalike.real"/></layout>"#,
+        );
+        let vendor =
+            "src/vendor/magento/theme-adminhtml-backend/Magento_Backend/layout/vendor_page.xml";
+        write_file(root, vendor, "<page/>");
+        write_file(
+            root,
+            "src/vendor/acme/blue/composer.json",
+            r#"{"type":"magento2-theme"}"#,
+        );
+        let custom = "src/vendor/acme/blue/Magento_Catalog/layout/custom_page.xml";
+        write_file(root, custom, "<page/>");
+        let mut server = start(&project, &state);
+        let reply = query(
+            &mut server,
+            "ACME_CHECKOUT",
+            json!({"area":"FRONTEND","module":"Magento_Checkout"}),
+        );
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(reply["total"], 6);
+        for (index, row) in reply["records"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(
+                row["path"],
+                if index % 2 == 0 {
+                    BASE_OVERRIDE
+                } else {
+                    PARENT_OVERRIDE
+                }
+            );
+            assert_eq!(row["area"], "frontend");
+            assert_eq!(row["module"], "Magento_Checkout");
+            assert_eq!(row["line"], if index < 2 { Value::Null } else { json!(2) });
+        }
+        assert_eq!(
+            reply["records"][2]["template"],
+            "Magento_Checkout::summary.phtml"
+        );
+        assert_eq!(reply["records"][4]["htmlClass"], "checkout wide");
+        let repeated = query(&mut server, "repeat", json!({"path":direct}));
+        assert_eq!(repeated["total"], 2);
+        assert_eq!(repeated["records"][0]["template"], "One.phtml");
+        assert_eq!(repeated["records"][1]["template"], "Two.phtml");
+        assert_eq!(repeated["records"][1]["line"], 1);
+        assert_eq!(query(&mut server, "lookalike", json!({}))["total"], 1);
+        let installed = query(&mut server, "vendor_page", json!({}));
+        assert_eq!(installed["records"][0]["area"], "adminhtml");
+        assert_eq!(installed["records"][0]["module"], "Magento_Backend");
+        let unlabelled = query(&mut server, "custom_page", json!({}));
+        assert_eq!(unlabelled["records"][0]["module"], "Magento_Catalog");
+        assert_eq!(unlabelled["records"][0]["area"], Value::Null);
+        assert_eq!(
+            query(&mut server, "custom_page", json!({"area":"frontend"}))["status"],
+            "no_matches"
+        );
+
+        fs::remove_file(root.join(BASE_OVERRIDE)).unwrap();
+        let changed = await_reply(
+            || {
+                query(
+                    &mut server,
+                    "acme_checkout",
+                    json!({"module":"Magento_Checkout"}),
+                )
+            },
+            |reply| reply["total"] == 3,
+        );
+        assert!(
+            changed["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["path"] == PARENT_OVERRIDE)
+        );
+        write_file(
+            root,
+            "src/vendor/acme/blueprint/theme.xml",
+            "<theme><title>Blueprint</title></theme>",
+        );
+        let registered = "src/vendor/acme/blueprint/Magento_Catalog/layout/newly_added.xml";
+        write_file(root, registered, "<page/>");
+        let added = await_reply(
+            || query(&mut server, "newly_added", json!({})),
+            |reply| reply["total"] == 1,
+        );
+        assert_eq!(added["records"][0]["path"], registered);
+        assert_eq!(added["records"][0]["module"], "Magento_Catalog");
+    }
+
+    #[test]
+    fn composer_theme_area_comes_from_literal_registration() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        let theme = "src/vendor/hyva-themes/magento2-default-theme";
+        let module = format!("{CATALOG}/view/frontend/layout/catalog_product_view.xml");
+        let theme_layout = format!("{theme}/Magento_Catalog/layout/catalog_product_view.xml");
+        write_module(root, CATALOG, "Magento_Catalog");
+        write_file(root, &module, "<page><body/></page>");
+        write_file(
+            root,
+            &format!("{theme}/composer.json"),
+            r#"{"type":"magento2-theme"}"#,
+        );
+        write_file(
+            root,
+            &theme_layout,
+            r#"<page><body><container name="product.detail.page.container"><block name="product.detail.page"/></container></body></page>"#,
+        );
+        let registration = write_file(
+            root,
+            &format!("{theme}/registration.php"),
+            r#"<?php
+            use Magento\Framework\Component\ComponentRegistrar;
+            ComponentRegistrar::register(ComponentRegistrar::THEME, 'frontend/Hyva/default', __DIR__);
+            "#,
+        );
+        let mut server = start(&project, &state);
+        assert_eq!(
+            query(&mut server, "catalog_product_view", json!({}))["total"],
+            2
+        );
+        let frontend = json!({"area":"frontend","module":"Magento_Catalog"});
+        let handles = query(&mut server, "catalog_product_view", frontend.clone());
+        assert_eq!(handles["status"], "ok");
+        assert_eq!(handles["complete"], true);
+        assert_eq!(handles["total"], 2, "{handles}");
+        assert!(
+            handles["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["path"] == theme_layout)
+        );
+        let entities = query(&mut server, "product.detail.page", frontend.clone());
+        assert_eq!(entities["status"], "ok");
+        assert_eq!(entities["complete"], true);
+        assert_eq!(entities["total"], 2);
+        for (row, kind) in entities["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(["block", "container"])
+        {
+            assert_eq!(row["kind"], kind);
+            assert_eq!(row["path"], theme_layout);
+            assert_eq!(row["area"], "frontend");
+        }
+
+        fs::write(
+            &registration,
+            r#"<?php
+            \Magento\Framework\Component\ComponentRegistrar::register(
+                \Magento\Framework\Component\ComponentRegistrar::THEME,
+                "adminhtml/Hyva/default",
+                __DIR__,
+            );
+            "#,
+        )
+        .unwrap();
+        let admin = await_reply(
+            || {
+                query(
+                    &mut server,
+                    "product.detail.page",
+                    json!({"area":"adminhtml"}),
+                )
+            },
+            |reply| reply["total"] == 2,
+        );
+        assert_eq!(admin["records"][0]["area"], "adminhtml");
+        assert_eq!(
+            query(&mut server, "product.detail.page", frontend)["status"],
+            "no_matches"
+        );
+    }
+
+    #[test]
+    fn layout_pages_follow_edits_moves_and_xml_failures() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        let module = write_module(root, "src/app/code/Acme/Catalog", "Acme_Catalog");
+        let base = "src/app/code/Acme/Catalog/view/base/page_layout/shop.xml";
+        let frontend = "src/app/code/Acme/Catalog/view/frontend/layout/shop_item.xml";
+        let old = write_file(
+            root,
+            base,
+            "<layout>\r\n<!-- Test 🛒 -->\r\n<container name=\"shop\"><block name=\"item.shop\"/></container></layout>",
+        );
+        let edited = write_file(
+            root,
+            frontend,
+            r#"<page><body><block name="shop.item"/></body></page>"#,
+        );
+        let mut server = start(&project, &state);
+        let first = query(
+            &mut server,
+            "shop",
+            json!({"module":"Acme_Catalog","limit":2}),
+        );
+        assert_eq!(first["total"], 5, "{first}");
+        assert_eq!(first["records"][0]["area"], "base");
+        assert_eq!(first["complete"], false);
+        let cursor = first["nextCursor"].clone();
+        let page = query(
+            &mut server,
+            "shop",
+            json!({"module":"Acme_Catalog","cursor":cursor}),
+        );
+        assert_eq!(page["offset"], 2);
+        assert_eq!(page["complete"], true);
+        assert_eq!(page["records"][0]["key"], "shop.item");
+        assert_eq!(page["records"][2]["line"], 3);
+        assert_eq!(
+            query(&mut server, "shop", json!({"cursor":cursor,"area":"base"}))["status"],
+            "stale_cursor"
+        );
+        for options in [
+            json!({"cursor":"abc"}),
+            json!({"effectiveArea":"global"}),
+            json!({"path":"../src"}),
+            json!({"limit":101}),
+        ] {
+            assert_eq!(
+                query(&mut server, "shop", options)["status"],
+                "invalid_request"
+            );
+        }
+        assert_eq!(
+            query(&mut server, "", json!({}))["status"],
+            "invalid_request"
+        );
+        assert!(tool(&mut server, json!({"name":"shop","area":"base"})).contains("require"));
+
+        fs::write(&edited, "<page><body></page>").unwrap();
+        let partial = await_reply(
+            || query(&mut server, "shop", json!({})),
+            |reply| reply["status"] == "partial",
+        );
+        assert_eq!(partial["incompleteSources"], json!([frontend]));
+        assert_eq!(partial["total"], 4);
+        assert_eq!(partial["complete"], false);
+        assert_eq!(
+            query(&mut server, "shop", json!({"area":"base"}))["status"],
+            "ok"
+        );
+        assert_eq!(
+            query(
+                &mut server,
+                "shop",
+                json!({"module":"Acme_Catalog","cursor":cursor})
+            )["status"],
+            "stale_cursor"
+        );
+        fs::remove_file(edited).unwrap();
+
+        fs::write(&module, "<config><module name=\"Acme_Renamed\"/></config>").unwrap();
+        let moved_to = root.join("src/app/code/Acme/Catalog/view/adminhtml/layout/renamed.xml");
+        fs::create_dir_all(moved_to.parent().unwrap()).unwrap();
+        fs::rename(old, &moved_to).unwrap();
+        let created = write_file(
+            root,
+            "src/app/code/Acme/Catalog/view/frontend/layout/created.xml",
+            r#"<page><body><container name="added.container" htmlTag="section" htmlClass="hce"><block name="added.block" template="Acme_Renamed::added.phtml"/></container></body></page>"#,
+        );
+        let moved = await_reply(
+            || {
+                query(
+                    &mut server,
+                    "renamed",
+                    json!({"module":"Acme_Renamed","area":"adminhtml"}),
+                )
+            },
+            |reply| reply["total"] == 1,
+        );
+        assert_eq!(
+            moved["records"][0]["path"],
+            "src/app/code/Acme/Catalog/view/adminhtml/layout/renamed.xml"
+        );
+        assert_eq!(
+            query(
+                &mut server,
+                "shop",
+                json!({"path":"src/app/code/Acme/Catalog/view/base"})
+            )["status"],
+            "no_matches"
+        );
+        assert!(
+            tool(&mut server, json!({"name":"added"})).contains("htmlTag=section htmlClass=hce")
+        );
+        fs::remove_file(created).unwrap();
+        await_reply(
+            || query(&mut server, "added", json!({})),
+            |reply| reply["status"] == "no_matches",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn layout_respects_checkout_boundaries_and_composer_vendor_dir() {
+        use std::os::unix::fs::symlink;
+
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let root = project.path();
+        let package = "src/deps/acme/shop";
+        let fallback = "src/vendor/acme/shop";
+        write_module(root, package, "Acme_Shop");
+        write_module(root, fallback, "Acme_Stale");
+        write_file(
+            root,
+            "src/composer.json",
+            r#"{"config":{"vendor-dir":"deps"}}"#,
+        );
+        let local = format!("{package}/view/frontend/layout/boundary.xml");
+        let ignored = format!("{fallback}/view/frontend/layout/boundary.xml");
+        write_file(root, &local, "<page/>");
+        write_file(root, &ignored, "<page/>");
+        let bad = write_file(
+            outside.path(),
+            "outside.xml",
+            r#"<page><block name="boundary.outside"/></page>"#,
+        );
+        let cache = write_file(
+            root,
+            "src/var/cache/output.xml",
+            r#"<page><block name="boundary.cache"/></page>"#,
+        );
+        let missing = root.join(format!("{THEME}/layout"));
+        fs::create_dir_all(&missing).unwrap();
+        symlink(bad, missing.join("boundary_outside.xml")).unwrap();
+        symlink(cache, missing.join("boundary_cache.xml")).unwrap();
+        let mut server = start(&project, &state);
+        let current = query(&mut server, "boundary", json!({}));
+        assert_eq!(current["status"], "ok", "{current}");
+        assert_eq!(current["total"], 1);
+        assert_eq!(current["records"][0]["path"], local);
+        write_file(root, "src/composer.json", "{}");
+        let changed = await_reply(
+            || query(&mut server, "boundary", json!({})),
+            |reply| reply["records"][0]["module"] == "Acme_Stale",
+        );
+        assert_eq!(changed["total"], 1);
+        assert_eq!(changed["records"][0]["path"], ignored);
+    }
+
+    #[test]
+    fn text_layout_limits_keep_json_declarations_available() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, CATALOG, "Magento_Catalog");
+        for i in 0..21 {
+            write_file(
+                root,
+                &format!("{CATALOG}/view/frontend/layout/repeated_{i:02}.xml"),
+                r#"<page><body><block name="repeated.block" class="Handler"/><block name="repeated.block" class="Handler"/></body></page>"#,
+            );
+        }
+        let mut server = start(&project, &state);
+        let text = tool(&mut server, json!({"name":"repeated"}));
+        assert_eq!(text.matches("class=Handler").count(), 10);
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("repeated_"))
+                .count(),
+            20
+        );
+        assert!(text.contains("More results exist."));
+        let result = query(&mut server, "repeated", json!({"limit":100}));
+        assert_eq!(result["total"], 63);
+        assert_eq!(result["complete"], true);
     }
 }
