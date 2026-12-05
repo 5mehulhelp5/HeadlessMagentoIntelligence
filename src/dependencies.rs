@@ -204,9 +204,7 @@ pub(crate) fn facts(
         Input::Data(bytes) => std::str::from_utf8(bytes).ok().map(normalize),
         _ => None,
     };
-    let parsed = xml
-        .as_ref()
-        .and_then(|xml| discovery::parse_module_xml(xml).ok());
+    let parsed = xml.as_ref().and_then(|xml| discovery::parse_xml(xml).ok());
     let Some(document) = parsed else {
         facts.problems.push(Problem::new(
             "invalid_xml",

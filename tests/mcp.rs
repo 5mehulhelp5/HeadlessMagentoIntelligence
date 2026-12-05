@@ -3971,3 +3971,555 @@ mod dependencies {
         );
     }
 }
+
+mod observers {
+    use super::*;
+
+    const ORDER: &str = "src/app/etc/config.php";
+    const BASE: &str = "src/vendor/inspect/base/etc/events.xml";
+    const LATER: &str = "src/app/code/Inspect/Later/etc/events.xml";
+    const ADMIN: &str = "src/app/code/Inspect/Later/etc/adminhtml/events.xml";
+    const OTHER_AREA: &str = "src/app/code/Inspect/Later/etc/frontend/events.xml";
+
+    fn tool(server: &mut Mcp, parameters: Value) -> String {
+        server.call("magento_inspect", json!({
+            "mode":"query","queryType":" event-observers ","parametersJson":parameters.to_string()
+        }))
+    }
+
+    fn query(server: &mut Mcp, event: &str, options: Value) -> Value {
+        let mut parameters = json!({"eventName":event, "format":"json"});
+        parameters
+            .as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        serde_json::from_str(&tool(server, parameters)).unwrap()
+    }
+
+    fn module(project: &Path, events: &str, name: &str) {
+        let (root, _) = events.split_once("/etc/").unwrap();
+        write_file(
+            project,
+            &format!("{root}/etc/module.xml"),
+            format!(r#"<config><module name="{name}"/></config>"#),
+        );
+    }
+
+    fn events(project: &Path, path: &str, declarations: &str) -> PathBuf {
+        write_file(
+            project,
+            path,
+            format!("<config>\r\n{declarations}\r\n</config>"),
+        )
+    }
+
+    fn start(project: &TempDir, state: &TempDir) -> Mcp {
+        let mut server = Mcp::start(project.path(), state.path());
+        server.initialize();
+        assert_eq!(server.configure()["status"], "ok");
+        server
+    }
+
+    #[test]
+    fn replays_captured_effective_observer_reply_with_source_filter() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let vendor = "src/vendor/magento/module-catalog/etc/events.xml";
+        let admin = "src/app/code/Foo/Bar/etc/adminhtml/events.xml";
+        module(project.path(), vendor, "Magento_Catalog");
+        module(project.path(), admin, "Foo_Bar");
+        write_file(
+            project.path(),
+            vendor,
+            format!(
+                "<config>\n{}    <event name=\"test_event_in_test_class\">\n        <observer name=\"test_observer\" instance=\"Magento\\Catalog\\Observer\\TestObserver\"/>\n    </event>\n</config>",
+                "\n".repeat(8)
+            ),
+        );
+        events(
+            project.path(),
+            admin,
+            r#"<event name="test_event_in_test_class"><observer name="test_observer" disabled="true"/></event>"#,
+        );
+        write_file(
+            project.path(),
+            ORDER,
+            "<?php return ['modules' => ['Magento_Catalog' => 1, 'Foo_Bar' => 1]];",
+        );
+        let mut server = start(&project, &state);
+        assert!(
+            server
+                .call("magento_inspect", json!({"mode":"help"}))
+                .contains("- `observers_for_event`:")
+        );
+        assert!(
+            server
+                .call(
+                    "magento_inspect",
+                    json!({"mode":"detailed_schema","queryType":"observers"})
+                )
+                .contains("Required: eventName")
+        );
+        assert!(!state.path().join("index-v1").exists());
+
+        let captured: Value =
+            serde_json::from_str(include_str!("fixtures/hce-release-contract.json")).unwrap();
+        let sample = &captured["effective_observers"];
+        let reply = server.request("tools/call", sample["request"]["params"].clone());
+        assert_eq!(
+            reply["result"]["isError"],
+            sample["reply"]["result"]["isError"]
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(text(&reply)).unwrap(),
+            serde_json::from_str::<Value>(text(&sample["reply"])).unwrap()
+        );
+    }
+
+    #[test]
+    fn resolves_observers_in_scope_then_module_order_and_tracks_load_order_edits() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        module(root, BASE, "Inspect_Base");
+        module(root, LATER, "Inspect_Later");
+        let off = "src/app/code/Inspect/Off/etc/events.xml";
+        module(root, off, "Inspect_Off");
+        let omitted = "src/app/code/Inspect/Omitted/etc/events.xml";
+        module(root, omitted, "Inspect_Omitted");
+        let ownerless = "src/app/code/Inspect/Ownerless/etc/events.xml";
+        events(
+            root,
+            BASE,
+            r#"<event name="placed"><observer name="log" instance="\Base\Logger" disabled="true"/></event>"#,
+        );
+        events(
+            root,
+            LATER,
+            r#"<event name="placed"><observer name="log" disabled="false"/></event>"#,
+        );
+        events(
+            root,
+            ADMIN,
+            r#"<event name="placed"><observer name="log"/></event>"#,
+        );
+        events(
+            root,
+            OTHER_AREA,
+            r#"<event name="placed"><observer name="log" instance="FrontendLogger"/></event>"#,
+        );
+        for path in [off, omitted, ownerless] {
+            events(
+                root,
+                path,
+                r#"<event name="placed"><observer name="log" instance="IgnoredLogger"/></event>"#,
+            );
+        }
+        let order = write_file(
+            root,
+            ORDER,
+            r#"<?php
+            /* generated */ return array(
+                'backend' => ['frontName' => 'admin', ['port' => 3306, 'value' => null]],
+                "modules" => array("Inspect_Base" => 1, "Inspect_Later" => true, 'Inspect_Off' => false,),
+            ); ?>"#,
+        );
+        let mut server = start(&project, &state);
+        let filtered =
+            json!({"effectiveArea":"ADMINHTML","area":"adminhtml","module":"Inspect_Later"});
+        let effective = query(&mut server, "placed", filtered.clone());
+        assert_eq!(effective["status"], "ok", "{effective}");
+        assert_eq!(effective["total"], 1);
+        assert_eq!(effective["scope"]["effectiveArea"], "adminhtml");
+        assert_eq!(effective["records"][0]["status"], "applies");
+        assert_eq!(effective["records"][0]["instanceFile"], BASE);
+        assert_eq!(effective["records"][0]["instance"], "Base\\Logger");
+        assert_eq!(effective["records"][0]["declaredDisabled"], Value::Null);
+        let rows = query(&mut server, "placed", json!({"effectiveArea":"adminhtml"}));
+        assert_eq!(rows["records"][0]["path"], ADMIN);
+        for (path, status) in [
+            (BASE, "overridden"),
+            (LATER, "overridden"),
+            (OTHER_AREA, "not_loaded"),
+            (omitted, "not_loaded"),
+            (ownerless, "not_loaded"),
+            (off, "disabled_module"),
+        ] {
+            let row = rows["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["path"] == path)
+                .unwrap();
+            assert_eq!(row["status"], status, "{row}");
+        }
+        assert!(
+            tool(
+                &mut server,
+                json!({"eventName":"placed","effectiveArea":"adminhtml","area":"adminhtml"})
+            )
+            .contains("status=applies")
+        );
+
+        // The global bucket now ends in true. An area with explicit false does not clear it.
+        fs::write(
+            &order,
+            "<?php return ['modules'=>['Inspect_Later'=>1,'Inspect_Base'=>1]];",
+        )
+        .unwrap();
+        let changed = await_reply(
+            || query(&mut server, "placed", filtered.clone()),
+            |reply| reply["records"][0]["status"] == "disabled",
+        );
+        assert_eq!(changed["records"][0]["decidedBy"], BASE);
+        events(
+            root,
+            ADMIN,
+            r#"<event name="placed"><observer name="log" disabled="false"/></event>"#,
+        );
+        let explicit = await_reply(
+            || query(&mut server, "placed", filtered.clone()),
+            |reply| reply["records"][0]["declaredDisabled"] == false,
+        );
+        assert_eq!(explicit["records"][0]["status"], "disabled");
+        assert_eq!(explicit["records"][0]["disabled"], false);
+        assert_eq!(explicit["records"][0]["instanceFile"], BASE);
+
+        for source in [
+            "<?php return ['modules' => getModules()];",
+            "<?php return ['modules' => ['Inspect_Base'=>1, 'Inspect_Base'=>0]];",
+            "<?php return ['modules' => ['Inspect_Base'=>2]];",
+            "<?php return ['modules' => []]; exit;",
+        ] {
+            fs::write(&order, source).unwrap();
+            let reply = await_reply(
+                || query(&mut server, "placed", filtered.clone()),
+                |reply| reply["mode"] == "candidates",
+            );
+            assert_eq!(reply["complete"], false);
+            assert_eq!(reply["records"][0]["status"], "candidate");
+            assert!(
+                reply["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("app/etc/config.php")
+            );
+        }
+        fs::write(&order, "<?php return ['modules'=>[]];").unwrap();
+        let empty = await_reply(
+            || query(&mut server, "placed", filtered.clone()),
+            |reply| reply["mode"] == "effective",
+        );
+        assert_eq!(empty["records"][0]["status"], "not_loaded");
+        fs::remove_file(order).unwrap();
+        await_reply(
+            || query(&mut server, "placed", filtered.clone()),
+            |reply| reply["mode"] == "candidates",
+        );
+        drop(server);
+        let mut restarted = start(&project, &state);
+        assert_eq!(
+            query(&mut restarted, "placed", filtered)["records"][0]["status"],
+            "candidate"
+        );
+    }
+
+    #[test]
+    fn declarations_preserve_duplicates_and_validate_pagination_and_scope() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        module(root, BASE, "Inspect_Base");
+        events(
+            root,
+            BASE,
+            r#"<event name="before_place"><observer name="first"/></event>
+<event name="place_after"><observer name="second" disabled="false"/></event>
+<event name="Place"><observer name="duplicate" instance="One"/><observer name="duplicate" instance="Two"/></event>
+<event name="Place"><observer name="distinct"/></event>"#,
+        );
+        module(root, ADMIN, "Inspect_Later");
+        events(
+            root,
+            ADMIN,
+            r#"<event name="place_after"><observer name="other" instance="Three"/></event>"#,
+        );
+        let mut server = start(&project, &state);
+        let first = query(
+            &mut server,
+            " PLACE ",
+            json!({"limit":"2","area":"GLOBAL","path":"./src//vendor"}),
+        );
+        assert_eq!(first["mode"], "declarations");
+        assert_eq!(first["total"], 5);
+        assert_eq!(first["complete"], false);
+        assert_eq!(first["records"][0]["key"], "Place");
+        assert_eq!(first["records"][0]["name"], "duplicate");
+        assert_eq!(first["records"][0]["instance"], "One");
+        assert_eq!(first["records"][1]["instance"], "Two");
+        assert_eq!(first["records"][1]["line"], 4);
+        assert_eq!(first["records"][1]["module"], "Inspect_Base");
+        let cursor = first["nextCursor"].clone();
+        let rest = query(
+            &mut server,
+            "PLACE",
+            json!({"limit":3,"area":"global","path":"src/vendor","cursor":cursor}),
+        );
+        assert_eq!(rest["offset"], 2);
+        assert_eq!(rest["complete"], true);
+        assert_eq!(rest["records"][0]["key"], "Place");
+        assert_eq!(rest["records"][1]["key"], "place_after");
+        assert_eq!(rest["records"][2]["key"], "before_place");
+        let changed_scope = query(
+            &mut server,
+            "PLACE",
+            json!({"cursor":cursor,"area":"adminhtml"}),
+        );
+        assert_eq!(changed_scope["status"], "stale_cursor");
+        let text = tool(&mut server, json!({"eventName":"place","area":"adminhtml"}));
+        assert!(text.starts_with("Found 1 event match(es)"));
+        assert!(!text.contains("instance=One"));
+        assert!(text.contains("observer=other instance=Three disabled=false"));
+        for options in [
+            json!({"limit":0}),
+            json!({"cursor":"abc"}),
+            json!({"area":3}),
+            json!({"area":" "}),
+            json!({"effectiveArea":null}),
+            json!({"effectiveArea":"etc/adminhtml"}),
+            json!({"path":"../vendor"}),
+        ] {
+            assert_eq!(
+                query(&mut server, "place", options)["status"],
+                "invalid_request"
+            );
+        }
+        assert_eq!(
+            query(&mut server, "", json!({}))["status"],
+            "invalid_request"
+        );
+        assert_eq!(
+            query(&mut server, "never", json!({}))["status"],
+            "no_matches"
+        );
+        assert!(
+            tool(&mut server, json!({"eventName":"place","format":"yaml"}))
+                .contains("format must be")
+        );
+        assert!(tool(&mut server, json!({"eventName":"place","limit":1})).contains("require"));
+        assert!(
+            tool(
+                &mut server,
+                json!({"eventName":"place","module":"Inspect_Base"})
+            )
+            .contains("require")
+        );
+        assert!(tool(&mut server, json!({"eventName":"place","path":"src"})).contains("require"));
+
+        events(
+            root,
+            BASE,
+            r#"<event name="place"><observer name="replacement" instance="New"/></event>"#,
+        );
+        let stale = await_reply(
+            || {
+                query(
+                    &mut server,
+                    "PLACE",
+                    json!({"limit":3,"area":"global","path":"src/vendor","cursor":cursor}),
+                )
+            },
+            |reply| reply["status"] == "stale_cursor",
+        );
+        assert_eq!(stale["complete"], false);
+    }
+
+    #[test]
+    fn malformed_sources_clear_old_records_and_report_relevant_incomplete_coverage() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        module(root, BASE, "Inspect_Base");
+        module(root, ADMIN, "Inspect_Later");
+        events(
+            root,
+            BASE,
+            r#"<event name="known"><observer name="existing" instance="Known"/></event>"#,
+        );
+        let edited = events(
+            root,
+            ADMIN,
+            r#"<event name="known"><observer name="extra" instance="Extra"/></event>"#,
+        );
+        write_file(
+            root,
+            ORDER,
+            "<?php return ['modules'=>['Inspect_Base'=>1,'Inspect_Later'=>1]];",
+        );
+        let mut server = start(&project, &state);
+        assert_eq!(query(&mut server, "known", json!({}))["total"], 2);
+        fs::write(&edited, "<config><event></config>").unwrap();
+        let partial = await_reply(
+            || query(&mut server, "known", json!({})),
+            |reply| reply["status"] == "partial",
+        );
+        assert_eq!(partial["total"], 1);
+        assert_eq!(partial["incompleteSources"], json!([ADMIN]));
+        assert_eq!(partial["complete"], false);
+        assert_eq!(
+            query(&mut server, "known", json!({"area":"global"}))["status"],
+            "ok"
+        );
+        let effective = query(
+            &mut server,
+            "known",
+            json!({"effectiveArea":"adminhtml","area":"global"}),
+        );
+        assert_eq!(effective["status"], "partial");
+        assert_eq!(effective["incompleteSources"], json!([ADMIN]));
+        assert_eq!(
+            query(&mut server, "known", json!({"effectiveArea":"frontend"}))["status"],
+            "ok"
+        );
+        fs::remove_file(edited).unwrap();
+        await_reply(
+            || query(&mut server, "known", json!({})),
+            |reply| reply["status"] == "ok" && reply["total"] == 1,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_a_linked_module_order_and_confines_observer_sources() {
+        use std::os::unix::fs::symlink;
+
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let root = project.path();
+        let vendor = "src/deps/inspect/base/etc/events.xml";
+        module(root, vendor, "Inspect_Base");
+        events(
+            root,
+            vendor,
+            r#"<event name="shipping"><observer name="base" instance="Shipping"/></event>"#,
+        );
+        write_file(
+            root,
+            "src/composer.json",
+            r#"{"config":{"vendor-dir":"deps"}}"#,
+        );
+        events(
+            root,
+            BASE,
+            r#"<event name="shipping"><observer name="obsolete" instance="Obsolete"/></event>"#,
+        );
+        module(root, ADMIN, "Inspect_Later");
+        let external_events = events(
+            outside.path(),
+            "events.xml",
+            r#"<event name="shipping"><observer name="external" instance="External"/></event>"#,
+        );
+        fs::create_dir_all(root.join(ADMIN).parent().unwrap()).unwrap();
+        symlink(external_events, root.join(ADMIN)).unwrap();
+        let excluded = events(
+            root,
+            "src/var/cache/copy.xml",
+            r#"<event name="shipping"><observer name="generated" instance="Generated"/></event>"#,
+        );
+        symlink(excluded, root.join(LATER)).unwrap();
+        fs::create_dir_all(root.join(ORDER).parent().unwrap()).unwrap();
+        symlink("../../var/cache/modules.php", root.join(ORDER)).unwrap();
+        let mut server = start(&project, &state);
+        let options = json!({"effectiveArea":"adminhtml"});
+        let missing = query(&mut server, "shipping", options.clone());
+        assert_eq!(missing["mode"], "candidates");
+        assert_eq!(missing["total"], 1);
+        assert_eq!(missing["records"][0]["path"], vendor);
+
+        let target = write_file(
+            root,
+            "src/var/cache/modules.php",
+            "<?php return ['modules'=>['Inspect_Base'=>1]];",
+        );
+        let loaded = await_reply(
+            || query(&mut server, "shipping", options.clone()),
+            |reply| reply["records"][0]["status"] == "applies",
+        );
+        assert_eq!(loaded["complete"], true);
+        let next = write_file(
+            root,
+            "src/var/cache/modules-new.php",
+            "<?php return ['modules'=>['Inspect_Base'=>0]];",
+        );
+        fs::rename(next, target).unwrap();
+        await_reply(
+            || query(&mut server, "shipping", options.clone()),
+            |reply| reply["records"][0]["status"] == "disabled_module",
+        );
+
+        // An external PHP alias cannot determine the load order for this checkout.
+        fs::remove_file(root.join(ORDER)).unwrap();
+        let external_config = write_file(
+            outside.path(),
+            "config.php",
+            "<?php return ['modules'=>['Inspect_Base'=>1]];",
+        );
+        symlink(external_config, root.join(ORDER)).unwrap();
+        await_reply(
+            || query(&mut server, "shipping", options.clone()),
+            |reply| reply["mode"] == "candidates",
+        );
+    }
+
+    #[test]
+    fn bounds_text_results_and_reports_an_oversized_source() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        module(root, BASE, "Inspect_Base");
+        module(root, LATER, "Inspect_Later");
+        let mut declarations = String::new();
+        for i in 0..21 {
+            declarations.push_str(&format!(r#"<event name="event_{i:02}">"#));
+            for j in 0..11 {
+                declarations.push_str(&format!(
+                    r#"<observer name="observer_{j:02}" instance="Handler"/>"#
+                ));
+            }
+            declarations.push_str("</event>");
+        }
+        events(root, BASE, &declarations);
+        write_file(
+            root,
+            ORDER,
+            "<?php return ['modules'=>['Inspect_Base'=>1]];",
+        );
+        let mut server = start(&project, &state);
+        let text = tool(&mut server, json!({"eventName":"event_"}));
+        assert!(text.contains("Found 21 event match(es)"));
+        assert_eq!(text.matches("observer=observer_").count(), 200);
+        assert!(text.contains("More results exist."));
+        let resolved = tool(
+            &mut server,
+            json!({"eventName":"event_","effectiveArea":"global"}),
+        );
+        assert!(resolved.contains("Showing 200 of 231 records."));
+        assert_eq!(resolved.matches("status=applies").count(), 200);
+        assert_eq!(
+            tool(&mut server, json!({"eventName":"missing"})),
+            "No Magento events matched \"missing\"."
+        );
+
+        write_file(root, LATER, vec![b' '; 2 * 1024 * 1024 + 1]);
+        let partial = await_reply(
+            || query(&mut server, "missing", json!({})),
+            |reply| reply["status"] == "partial",
+        );
+        assert_eq!(partial["incompleteSources"], json!([LATER]));
+        assert_eq!(
+            tool(&mut server, json!({"eventName":"missing"})),
+            "Some observer declarations could not be read."
+        );
+    }
+}

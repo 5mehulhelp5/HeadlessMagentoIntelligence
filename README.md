@@ -13,7 +13,7 @@ I started this project for my own Magento work. It's a work in progress, and if 
 
 ## Rust preview
 
-The Rust preview serves `magento_inspect` with `module` and `module_dependencies`, `magento_diagnostics`, `configure_magento_project`, `get_magento_root_path`, `get_magento_indexing_exclusions`, `configure_magento_indexing_exclusions`, `describe_magento_cli_environment`, `magento_intelligence`, `magento_magerun`, `magento_maintenance`, and `magento_skills` over MCP stdio. Module lookup uses an SQLite index.
+The Rust preview serves `magento_inspect` with `module`, `module_dependencies`, and `observers_for_event`, `magento_diagnostics`, `configure_magento_project`, `get_magento_root_path`, `get_magento_indexing_exclusions`, `configure_magento_indexing_exclusions`, `describe_magento_cli_environment`, `magento_intelligence`, `magento_magerun`, `magento_maintenance`, and `magento_skills` over MCP stdio. Module and observer lookups use an SQLite index.
 
 Build with Rust 1.89 or newer.
 
@@ -29,6 +29,8 @@ Settings and indexes default to `$XDG_STATE_HOME/magento-intelligence` or `~/.lo
 The module preview discovers declarations in the configured root, `app/code`, and standard Composer package directories, including an in-root `config.vendor-dir`. It keeps duplicate module names, prefers editable copies, and orders ties by path. Cursors from HCE require a new first page. Module dependencies and the remaining inspection and operational tools are tracked in the [migration plan](HEADLESS_RUST_MIGRATION_PLAN.md).
 
 Use `magento_inspect` with `queryType: "module_dependencies"` and `parametersJson: "{\"moduleName\":\"Magento_Catalog\",\"direction\":\"dependents\"}"` to find inbound module sequence and Composer references. Results include project-relative source ranges and package mappings from Composer manifests located directly at module roots.
+
+Use `observers_for_event` with `parametersJson: "{\"eventName\":\"catalog_product_save_after\",\"effectiveArea\":\"frontend\",\"format\":\"json\"}"` to see which observer declarations apply in an area. Skip `effectiveArea` to list declarations. The query reads the module order from the literal array in `app/etc/config.php` and reports candidates with incomplete coverage when that order is unavailable.
 
 Call `magento_skills` with `{"agentTarget":"agents"}` to check installed bundles, or with `{"mode":"install","skills":["magento-inspect"],"agentTarget":"agents"}` to install a selected bundle. The tool works before Magento setup and installs into the checkout's `.agents/skills/` folder for that target. The guides are based on Magento's `2026.3.7-alpha-2` release. [Bundled skill attribution](skills/COPYING.txt) · [OSL-3.0 license](skills/LICENSE.txt)
 
