@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod dependencies;
+mod observers;
 mod refresh;
 
 use self::refresh::Refresh;
@@ -56,6 +57,7 @@ impl WatchScope {
             ..Self::default()
         };
         scope.track(project, &magento.join("composer.json"), false);
+        scope.track(project, &magento.join(discovery::MODULE_ORDER_PATH), false);
         for relative in PROTECTED {
             scope.track(project, &magento.join(relative), true);
         }
@@ -232,6 +234,7 @@ impl Index {
         );",
         )?;
         dependencies::create_tables(&connection)?;
+        observers::create_tables(&connection)?;
         Ok(Self {
             project,
             magento,
@@ -328,8 +331,10 @@ impl Index {
         ));
         // Use the same resolved policy for the watcher and this inventory.
         *self.watch_scope.write().expect("watch scope lock") = Arc::clone(&scope);
+        let roots =
+            discovery::module_roots(&self.project, &self.magento, &scope.exclusions, &vendor)?;
         let inventory =
-            discovery::modules(&self.project, &self.magento, &scope.exclusions, &vendor)?;
+            discovery::modules(&self.project, &self.magento, &scope.exclusions, &roots)?;
         let tx = self.connection.transaction()?;
         let old_paths = {
             let mut statement = tx.prepare("SELECT path FROM source")?;
@@ -398,6 +403,17 @@ impl Index {
             return Ok(None);
         }
         dependencies.finish()?;
+        if !observers::reconcile(
+            &tx,
+            &self.project,
+            &self.magento,
+            &scope.exclusions,
+            &roots,
+            started,
+            timeout,
+        )? {
+            return Ok(None);
+        }
         let fingerprint = scope.exclusions.fingerprint(&self.policy)?;
         tx.execute(
             "INSERT INTO index_state (id, exclusion_policy) VALUES (1, ?1)
@@ -414,6 +430,14 @@ impl Index {
         request: &crate::dependencies::Request<'_>,
     ) -> Result<serde_json::Value> {
         dependencies::query(&self.connection, request)
+    }
+
+    pub(crate) fn event_observers(
+        &self,
+        event: &str,
+        effective: bool,
+    ) -> Result<crate::observers::Snapshot> {
+        observers::query(&self.connection, event, effective)
     }
 
     /// Read matching declarations from the current committed snapshot.

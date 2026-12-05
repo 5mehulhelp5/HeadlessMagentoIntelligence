@@ -133,6 +133,12 @@ pub(crate) fn composer_manifest(project: &Path, magento: &Path) -> io::Result<Op
     Ok(confined_target(project, &magento.join("composer.json"))?.filter(|path| path.is_file()))
 }
 
+pub(crate) const MODULE_ORDER_PATH: &str = "app/etc/config.php";
+
+pub(crate) fn module_order_file(project: &Path, magento: &Path) -> io::Result<Option<PathBuf>> {
+    Ok(confined_target(project, &magento.join(MODULE_ORDER_PATH))?.filter(|path| path.is_file()))
+}
+
 pub(crate) fn source_target(
     project: &Path,
     magento: &Path,
@@ -219,12 +225,12 @@ pub(crate) fn composer_vendor_dir(magento: &Path, manifest: Option<&Path>) -> Re
     Ok(magento.join(vendor))
 }
 
-pub(crate) fn modules(
+pub(crate) fn module_roots(
     project: &Path,
     magento: &Path,
     scope: &Scope,
     vendor_dir: &Path,
-) -> Result<BTreeMap<String, Source>> {
+) -> Result<BTreeMap<PathBuf, bool>> {
     let mut roots = BTreeMap::from([(magento.to_owned(), magento == project)]);
     for root in packages(project, magento, vendor_dir, scope)? {
         roots.insert(root, false);
@@ -232,6 +238,15 @@ pub(crate) fn modules(
     for root in packages(project, magento, &magento.join("app/code"), scope)? {
         roots.insert(root, true);
     }
+    Ok(roots)
+}
+
+pub(crate) fn modules(
+    project: &Path,
+    magento: &Path,
+    scope: &Scope,
+    roots: &BTreeMap<PathBuf, bool>,
+) -> Result<BTreeMap<String, Source>> {
     let mut files = BTreeMap::new();
     for (root, editable) in roots {
         let etc = root.join("etc");
@@ -251,17 +266,17 @@ pub(crate) fn modules(
             relative(project, &file)?,
             Source {
                 file: target,
-                root: relative(project, &root)?,
+                root: relative(project, root)?,
                 etc: relative(project, &etc)?,
                 view,
-                editable,
+                editable: *editable,
             },
         );
     }
     Ok(files)
 }
 
-pub(crate) fn parse_module_xml(xml: &str) -> Result<Document<'_>, roxmltree::Error> {
+pub(crate) fn parse_xml(xml: &str) -> Result<Document<'_>, roxmltree::Error> {
     Document::parse_with_options(
         xml,
         ParsingOptions {
@@ -273,7 +288,7 @@ pub(crate) fn parse_module_xml(xml: &str) -> Result<Document<'_>, roxmltree::Err
 }
 
 pub(crate) fn declarations(bytes: &[u8]) -> Result<Vec<(String, Range<usize>)>> {
-    let document = parse_module_xml(std::str::from_utf8(bytes)?)?;
+    let document = parse_xml(std::str::from_utf8(bytes)?)?;
     let root = document.root_element();
     let mut declarations = Vec::new();
     let mut seen = BTreeSet::new();

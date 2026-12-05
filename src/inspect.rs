@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    ops::Range,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -11,6 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     dependencies, discovery, exclusions,
     index::{Index, ModuleMatch},
+    observers,
     project::{Project, Settings},
 };
 
@@ -21,6 +23,7 @@ const CURSOR_VERSION: &str = "rust-v1";
 const INDEXING: &str = "Indexes are not ready yet. Wait for indexing to finish and retry.";
 const MISSING_TYPE: &str = "Provide queryType to inspect. Call magento_inspect with mode `help` for the compact query catalog.";
 const MISSING_PARAMETER: &str = "Missing required parameter `moduleName` for queryType `module`.";
+const TEXT_TRUNCATED_HINT: &str = "More results exist. Add \"format\":\"json\" to parametersJson and follow nextCursor to read every record; detailed_schema lists the filters of this queryType.";
 
 pub(crate) const HELP: &str = r#"Magento inspection library
 
@@ -32,6 +35,7 @@ Use this as a three-step lookup flow to keep context small:
 Queries:
 - `module`: Find modules by exact or partial Magento module name.
 - `module_dependencies`: Inspect declared sequence ordering and Composer package requirements in either direction.
+- `observers_for_event`: Find observer declarations by full or partial Magento event name and resolve area overrides.
 
 Next: call mode `detailed_schema` with one queryType before querying."#;
 
@@ -64,6 +68,7 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
             return match kind.as_str() {
                 QUERY_TYPE => SCHEMA.into(),
                 dependencies::NAME => dependencies::SCHEMA.into(),
+                observers::NAME => observers::SCHEMA.into(),
                 _ => unsupported(&kind).1,
             };
         }
@@ -83,6 +88,9 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
     if kind == dependencies::NAME {
         return inspect_dependencies(project, &parameters);
     }
+    if kind == observers::NAME {
+        return inspect_observers(project, &parameters, &format);
+    }
     if kind != QUERY_TYPE {
         let (status, message) = unsupported(&kind);
         return respond_error(structured, &kind, "", None, status, &message);
@@ -94,7 +102,7 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
     };
 
     let name = parameter_text(&parameters, "moduleName").unwrap_or_default();
-    let options = match Options::parse(&parameters, &format) {
+    let options = match Options::parse(&parameters, &format, false) {
         Ok(options) => options,
         Err(message) => {
             return respond_error(structured, &kind, &name, None, "invalid_request", &message);
@@ -167,6 +175,147 @@ fn inspect_dependencies(project: &mut Project, parameters: &Value) -> String {
     }
 }
 
+fn inspect_observers(project: &mut Project, parameters: &Value, format: &str) -> String {
+    let structured = format == "json";
+    let kind = observers::NAME;
+    let event = parameter_text(parameters, "eventName").unwrap_or_default();
+    let options = match Options::parse(parameters, format, true) {
+        Ok(options) => options,
+        Err(message) => {
+            return respond_error(structured, kind, &event, None, "invalid_request", &message);
+        }
+    };
+    if event.is_empty() {
+        let mut message =
+            "Missing required parameter `eventName` for queryType `observers_for_event`."
+                .to_owned();
+        if !structured {
+            message.push_str(" Call magento_inspect with mode `detailed_schema` and queryType `observers_for_event` for the expected parameters.");
+        }
+        return respond_error(
+            structured,
+            kind,
+            &event,
+            Some(&options),
+            "invalid_request",
+            &message,
+        );
+    }
+    let (settings, root) = match configured_project(project) {
+        Ok(configured) => configured,
+        Err(message) => {
+            return respond_error(
+                structured,
+                kind,
+                &event,
+                Some(&options),
+                "unavailable",
+                &message,
+            );
+        }
+    };
+    let identity = (project.path.clone(), root.clone());
+    let index = match ready_index(project, &settings, &root) {
+        Ok(index) => index,
+        Err((status, message)) => {
+            return respond_error(structured, kind, &event, Some(&options), status, &message);
+        }
+    };
+    let snapshot = match index.event_observers(&event, options.effective_area.is_some()) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            return respond_error(
+                structured,
+                kind,
+                &event,
+                Some(&options),
+                "unavailable",
+                &error.to_string(),
+            );
+        }
+    };
+    let mut resolution = observers::resolve(&snapshot, options.effective_area.as_deref());
+    resolution.decisions.retain(|decision| {
+        let source = decision.source;
+        options.matches_source(&source.path, Some(&source.area), source.module.as_deref())
+    });
+    let incomplete: Vec<_> = resolution
+        .incomplete
+        .iter()
+        .filter(|source| {
+            options.effective_area.is_some()
+                || options.matches_source(
+                    &source.path,
+                    source.area.as_deref(),
+                    source.module.as_deref(),
+                )
+        })
+        .map(|source| source.path.as_str())
+        .collect();
+    let partial = !incomplete.is_empty();
+    if partial {
+        resolution.message = if resolution.complete {
+            observers::INCOMPLETE.into()
+        } else {
+            format!("{} {}", resolution.message, observers::INCOMPLETE)
+        };
+    }
+    if !structured {
+        return observers::render_text(
+            &event,
+            &resolution.decisions,
+            options.effective_area.is_some(),
+            &resolution.message,
+            partial,
+            TEXT_TRUNCATED_HINT,
+        );
+    }
+    let records: Vec<_> = resolution
+        .decisions
+        .iter()
+        .map(observers::Decision::json)
+        .collect();
+    let scope = options.scope();
+    let fingerprint = format!(
+        "{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&(
+                identity,
+                kind,
+                &event,
+                &scope,
+                resolution.mode,
+                &records,
+                &incomplete
+            ))
+            .expect("observer results are serializable")
+        )
+    );
+    let (page, next) = match options.page(records.len(), &fingerprint) {
+        Ok(page) => page,
+        Err((status, message)) => {
+            return respond_error(true, kind, &event, Some(&options), status, message);
+        }
+    };
+    let status = if partial {
+        "partial"
+    } else if records.is_empty() {
+        "no_matches"
+    } else {
+        "ok"
+    };
+    let mut reply = json!({
+        "schemaVersion":1,"queryType":kind,"query":event,"scope":scope,"mode":resolution.mode,
+        "status":status,"message":resolution.message,"total":records.len(),"offset":page.start,
+        "returned":page.len(),"complete":next.is_none() && resolution.complete && !partial,
+        "nextCursor":next,"records":records[page]
+    });
+    if partial {
+        reply["incompleteSources"] = json!(incomplete);
+    }
+    reply.to_string()
+}
+
 fn configured_project(project: &mut Project) -> Result<(Settings, PathBuf), String> {
     let settings = project.load().map_err(|error| error.to_string())?;
     if !settings.enabled {
@@ -211,7 +360,7 @@ fn normalize_type(raw: &str) -> String {
         "magento_module" | "modules" => QUERY_TYPE.into(),
         "di" | "di_for_class" => "di_config".into(),
         "plugins" | "plugin_method" => "plugins_for_method".into(),
-        "observers" | "event_observers" => "observers_for_event".into(),
+        "observers" | "event_observers" => observers::NAME.into(),
         "layout" => "layout_entities".into(),
         "ui" | "ui_components" => "ui_component".into(),
         "acl" | "menu" => "acl_or_menu".into(),
@@ -222,23 +371,17 @@ fn normalize_type(raw: &str) -> String {
 fn unsupported(kind: &str) -> (&'static str, String) {
     match kind {
         "" => ("invalid_request", MISSING_TYPE.into()),
-        "di_config"
-        | "plugins_for_method"
-        | "observers_for_event"
-        | "layout_entities"
-        | "ui_component"
-        | "ui_template"
-        | "acl_or_menu"
-        | "js_config" => (
+        "di_config" | "plugins_for_method" | "layout_entities" | "ui_component" | "ui_template"
+        | "acl_or_menu" | "js_config" => (
             "unavailable",
             format!(
-                "Query `{kind}` is unavailable in this host. Available queries: module, module_dependencies."
+                "Query `{kind}` is unavailable in this host. Available queries: module, module_dependencies, observers_for_event."
             ),
         ),
         _ => (
             "invalid_request",
             format!(
-                "Unknown queryType `{kind}`. Supported values: module, module_dependencies. Call magento_inspect with mode `help` for the compact query catalog."
+                "Unknown queryType `{kind}`. Supported values: module, module_dependencies, observers_for_event. Call magento_inspect with mode `help` for the compact query catalog."
             ),
         ),
     }
@@ -270,16 +413,21 @@ struct Options {
     limit: usize,
     cursor: Option<String>,
     path: Option<String>,
+    module: Option<String>,
+    area: Option<String>,
+    effective_area: Option<String>,
 }
 
+type CursorError = (&'static str, &'static str);
+
 impl Options {
-    fn parse(parameters: &Value, format: &str) -> Result<Self, String> {
+    fn parse(parameters: &Value, format: &str, effective: bool) -> Result<Self, String> {
         if !matches!(format, "text" | "json") {
             return Err("format must be `text` or `json`.".into());
         }
         let supplied = ["limit", "cursor", "module", "area", "path"]
             .into_iter()
-            .filter(|key| parameters.get(key).is_some())
+            .filter(|key| parameters.get(key).is_some() && !(effective && *key == "area"))
             .collect::<Vec<_>>();
         if format == "text" && !supplied.is_empty() {
             let names = supplied
@@ -290,7 +438,7 @@ impl Options {
             return Err(format!("{names} require `\"format\":\"json\"`."));
         }
         for filter in ["module", "area"] {
-            if parameters.get(filter).is_some() {
+            if !effective && parameters.get(filter).is_some() {
                 return Err(format!(
                     "Filter `{filter}` is not supported for this queryType. Supported filters: `path`."
                 ));
@@ -305,7 +453,7 @@ impl Options {
                 .filter(|value| (1..=MAX_LIMIT).contains(value))
                 .ok_or("limit must be an integer from 1 to 100.")?,
         };
-        if parameters.get("effectiveArea").is_some() {
+        if !effective && parameters.get("effectiveArea").is_some() {
             return Err("effectiveArea is not supported for this queryType.".into());
         }
         let path = parameter_text(parameters, "path")
@@ -317,12 +465,74 @@ impl Options {
             limit,
             cursor,
             path,
+            module: parameter_text(parameters, "module").filter(|text| !text.is_empty()),
+            area: area_parameter(parameters, "area")?,
+            effective_area: area_parameter(parameters, "effectiveArea")?,
         })
     }
 
     fn scope(&self) -> Value {
-        json!({"module":null, "area":null, "path":self.path})
+        let mut scope = json!({"module":self.module, "area":self.area, "path":self.path});
+        if let Some(area) = &self.effective_area {
+            scope["effectiveArea"] = json!(area);
+        }
+        scope
     }
+
+    fn matches_source(&self, path: &str, area: Option<&str>, module: Option<&str>) -> bool {
+        self.module
+            .as_deref()
+            .is_none_or(|filter| module == Some(filter))
+            && self
+                .area
+                .as_deref()
+                .is_none_or(|filter| area.is_none_or(|area| filter == area))
+            && self.path.as_deref().is_none_or(|filter| {
+                path == filter
+                    || path
+                        .strip_prefix(filter)
+                        .is_some_and(|tail| tail.starts_with('/'))
+            })
+    }
+
+    fn page(
+        &self,
+        total: usize,
+        fingerprint: &str,
+    ) -> Result<(Range<usize>, Option<String>), CursorError> {
+        let offset = self
+            .cursor
+            .as_deref()
+            .map(|cursor| cursor_offset(cursor, fingerprint))
+            .transpose()?
+            .unwrap_or_default();
+        if offset > total {
+            return Err((
+                "invalid_request",
+                "cursor points past the end of the result. Start again without cursor.",
+            ));
+        }
+        let end = (offset + self.limit).min(total);
+        let next = (end < total)
+            .then(|| URL_SAFE_NO_PAD.encode(format!("{CURSOR_VERSION}:{end}:{fingerprint}")));
+        Ok((offset..end, next))
+    }
+}
+
+fn area_parameter(parameters: &Value, name: &str) -> Result<Option<String>, String> {
+    parameters
+        .get(name)
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::trim)
+                .filter(|area| observers::is_area_name(area))
+                .map(str::to_ascii_lowercase)
+                .ok_or_else(|| {
+                    format!("`{name}` must be a nonblank area name such as `frontend` or `global`.")
+                })
+        })
+        .transpose()
 }
 
 fn normalize_path(raw: &str) -> Result<String, String> {
@@ -375,30 +585,12 @@ fn render_json(
                 .expect("module results are serializable")
         )
     );
-    let continuation = options
-        .cursor
-        .as_deref()
-        .map(|cursor| cursor_offset(cursor, &fingerprint))
-        .transpose();
-    let offset = match continuation {
-        Ok(offset) if offset.unwrap_or_default() <= records.len() => offset.unwrap_or_default(),
-        Ok(_) => {
-            return respond_error(
-                true,
-                QUERY_TYPE,
-                name,
-                Some(options),
-                "invalid_request",
-                "cursor points past the end of the result. Start again without cursor.",
-            );
-        }
+    let (page, next) = match options.page(records.len(), &fingerprint) {
+        Ok(page) => page,
         Err((status, message)) => {
             return respond_error(true, QUERY_TYPE, name, Some(options), status, message);
         }
     };
-    let end = (offset + options.limit).min(records.len());
-    let next = (end < records.len())
-        .then(|| URL_SAFE_NO_PAD.encode(format!("{CURSOR_VERSION}:{end}:{fingerprint}")));
     let status = if !incomplete.is_empty() {
         "partial"
     } else if records.is_empty() {
@@ -407,8 +599,8 @@ fn render_json(
         "ok"
     };
     let mut reply = json!({"schemaVersion":1, "queryType":QUERY_TYPE, "query":name, "scope":options.scope(),
-        "status":status, "total":records.len(), "offset":offset, "returned":end-offset,
-        "complete":next.is_none() && incomplete.is_empty(), "nextCursor":next, "records":records[offset..end]});
+        "status":status, "total":records.len(), "offset":page.start, "returned":page.len(),
+        "complete":next.is_none() && incomplete.is_empty(), "nextCursor":next, "records":records[page]});
     if !incomplete.is_empty() {
         reply["message"] = json!("Some module declarations could not be read.");
         reply["incompleteSources"] = json!(incomplete);
@@ -416,7 +608,7 @@ fn render_json(
     reply.to_string()
 }
 
-fn cursor_offset(cursor: &str, fingerprint: &str) -> Result<usize, (&'static str, &'static str)> {
+fn cursor_offset(cursor: &str, fingerprint: &str) -> Result<usize, CursorError> {
     const INVALID: (&str, &str) = (
         "invalid_request",
         "cursor is not a nextCursor value from this tool.",
@@ -460,7 +652,8 @@ fn render_text(name: &str, records: &[ModuleMatch], incomplete: &[String]) -> St
     for record in records {
         if last != Some(&record.name) {
             if shown == DEFAULT_LIMIT {
-                text.push_str("\n\nMore results exist. Add \"format\":\"json\" to parametersJson and follow nextCursor to read every record; detailed_schema lists the filters of this queryType.");
+                text.push_str("\n\n");
+                text.push_str(TEXT_TRUNCATED_HINT);
                 break;
             }
             last = Some(&record.name);

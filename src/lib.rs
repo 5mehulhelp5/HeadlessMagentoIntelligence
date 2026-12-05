@@ -7,6 +7,7 @@ mod index;
 mod inspect;
 mod magerun;
 mod maintenance;
+mod observers;
 
 mod probe;
 mod project;

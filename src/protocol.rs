@@ -104,7 +104,7 @@ impl Tool {
                 &[],
             ),
             Self::Inspect => (
-                "Inspect Magento module declarations and dependencies. Use help, detailed_schema, or query. Use module for text or JSON module lookup and module_dependencies for JSON sequence ordering and Composer requirements.",
+                "Inspect Magento module declarations, dependencies, and event observers. Use help, detailed_schema, or query. Use module for module lookup, module_dependencies for sequence and Composer dependencies, or observers_for_event for declarations and area overrides.",
                 json!({"mode":{"type":"string"}, "queryType":{"type":"string"},
                     "parametersJson":{"type":"string"}}),
                 &["mode"],
