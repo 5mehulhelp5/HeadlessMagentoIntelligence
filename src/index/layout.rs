@@ -6,7 +6,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     discovery::{MAX_SOURCE_BYTES, read_limited},
-    layout::{self, Entity, Kind, Record, Source, sources::File},
+    layout::{self, Entity, Kind, Record},
+    view_sources::{File, Source},
 };
 
 pub(super) fn create_tables(db: &Connection) -> Result<()> {
@@ -91,7 +92,7 @@ pub(super) fn reconcile(
         )?;
         // A filename still identifies the handle when its XML cannot be parsed.
         let entities = file
-            .handle
+            .name
             .map(Entity::handle)
             .into_iter()
             .chain(declarations.into_iter().flatten());
