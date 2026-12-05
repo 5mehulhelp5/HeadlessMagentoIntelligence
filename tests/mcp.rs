@@ -269,7 +269,7 @@ fn stdio_replays_pinned_hce_module_contract() {
     assert!(schema.contains("Call directly as magento_inspect."));
     let help = server.call("magento_inspect", json!({"mode":"help"}));
     assert!(help.contains("- `module`:"));
-    assert!(!help.contains("module_dependencies"));
+    assert!(help.contains("- `module_dependencies`:"));
     assert!(!state.path().join("index-v1").exists());
     assert_eq!(server.configure()["status"], "ok");
     assert!(!state.path().join("index-v1").exists());
@@ -1706,9 +1706,12 @@ fn stdio_configures_nested_checkout_and_observes_saved_changes() {
         active_root["magentoPath"],
         configured["settings"]["magentoPath"]
     );
-    let unported = server.json("magento_inspect", json!({
-        "mode":"query","queryType":"module_dependencies","parametersJson":"{\"format\":\"json\"}"
-    }));
+    let unported = server.json(
+        "magento_inspect",
+        json!({
+            "mode":"query","queryType":"di_config","parametersJson":"{\"format\":\"json\"}"
+        }),
+    );
     assert_eq!(unported["status"], "unavailable");
 
     let first = server.inspect(json!({"moduleName":"Case_", "format":"json","limit":1}));
@@ -3573,5 +3576,398 @@ mod exclusions {
         noisy.join().unwrap();
         assert_eq!(updated["records"][0]["module"], "Acme_Renamed");
         assert_eq!(lookup["status"], "ok", "{lookup}");
+    }
+}
+
+mod dependencies {
+    use super::*;
+
+    fn query(server: &mut Mcp, parameters: Value) -> Value {
+        server.json("magento_inspect", json!({
+            "mode":"query","queryType":"module_dependencies","parametersJson":parameters.to_string()
+        }))
+    }
+
+    fn start(project: &TempDir, state: &TempDir) -> Mcp {
+        let mut server = Mcp::start(project.path(), state.path());
+        server.initialize();
+        assert_eq!(server.configure()["status"], "ok");
+        server
+    }
+
+    #[test]
+    fn replays_module_dependency_contract_and_tracks_xml_and_manifest_edits() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let fixture: Value =
+            serde_json::from_str(include_str!("fixtures/module-dependencies-query.json")).unwrap();
+        let files = fixture["files"].as_object().unwrap();
+        for (path, body) in files {
+            write_file(project.path(), path, body.as_str().unwrap());
+        }
+        let mut server = start(&project, &state);
+        assert!(
+            server
+                .call(
+                    "magento_inspect",
+                    json!({"mode":"detailed_schema","queryType":"module-dependencies"})
+                )
+                .contains("Required: moduleName")
+        );
+        assert!(!state.path().join("index-v1").exists());
+
+        let feature = query(
+            &mut server,
+            json!({"moduleName":"Graph_Feature","direction":"dependencies"}),
+        );
+        assert_eq!(feature["status"], "ok", "{feature}");
+        assert_eq!(feature["totalEdges"], 5);
+        assert_eq!(feature["scan"]["moduleFiles"], 5);
+        assert_eq!(feature["scan"]["composerFiles"], 4);
+        let edges = feature["edges"].as_array().unwrap();
+        assert_eq!(
+            edges
+                .iter()
+                .map(|edge| edge["kind"].as_str().unwrap())
+                .collect::<std::collections::BTreeSet<_>>(),
+            ["composer_require", "composer_require_dev", "sequence_after"]
+                .into_iter()
+                .collect()
+        );
+        for edge in edges {
+            let from = &edge["source"];
+            let body = files[from["path"].as_str().unwrap()].as_str().unwrap();
+            let start = from["startOffset"].as_u64().unwrap() as usize;
+            let end = from["endOffset"].as_u64().unwrap() as usize;
+            let target = edge["toPackage"]
+                .as_str()
+                .or_else(|| edge["toModule"].as_str())
+                .unwrap();
+            assert_eq!(&body[start..end], format!("\"{target}\""));
+            assert_eq!(from["line"], body[..start].lines().count());
+            if target == "graph/core" {
+                assert_eq!(edge["targetModules"], json!(["Graph_Core"]));
+            }
+            if target == "php" {
+                assert_eq!(edge["targetModules"], json!([]));
+            }
+        }
+        let core = query(
+            &mut server,
+            json!({"moduleName":"Graph_Core","direction":"dependents"}),
+        );
+        assert_eq!(core["declarationCount"], 2);
+        assert_eq!(core["totalEdges"], 3);
+        let missing = query(&mut server, json!({"moduleName":"Graph_Missing"}));
+        assert_eq!(missing["status"], "module_not_found");
+        assert_eq!(missing["totalEdges"], 1);
+        assert_eq!(
+            query(&mut server, json!({"moduleName":"graph_core"}))["totalEdges"],
+            0
+        );
+        assert_eq!(
+            query(&mut server, json!({"moduleName":"Graph_Loose"}))["declarations"][0]["composerStatus"],
+            "absent"
+        );
+        let truncated = query(&mut server, json!({"moduleName":"Graph_Feature","limit":1}));
+        assert_eq!(truncated["status"], "partial");
+        assert_eq!(truncated["truncated"], true);
+        assert_eq!(truncated["returnedEdges"], 1);
+        for limit in [json!(0), json!(101), json!(1.5), json!("2")] {
+            assert_eq!(
+                query(
+                    &mut server,
+                    json!({"moduleName":"Graph_Core","limit":limit})
+                )["status"],
+                "invalid_request"
+            );
+        }
+        assert_eq!(
+            query(
+                &mut server,
+                json!({"moduleName":"Graph_Core","direction":"sideways"})
+            )["status"],
+            "invalid_request"
+        );
+
+        let path = fixture["featureModule"].as_str().unwrap();
+        write_file(
+            project.path(),
+            path,
+            files[path]
+                .as_str()
+                .unwrap()
+                .replace("Graph_Missing", "Graph_New"),
+        );
+        await_reply(
+            || query(&mut server, json!({"moduleName":"Graph_New"})),
+            |result| result["totalEdges"] == 1,
+        );
+        assert_eq!(
+            query(&mut server, json!({"moduleName":"Graph_Missing"}))["totalEdges"],
+            0
+        );
+        let composer = fixture["featureComposer"].as_str().unwrap();
+        let mut manifest: Value = serde_json::from_str(files[composer].as_str().unwrap()).unwrap();
+        manifest["require"]["graph/dev"] = json!("^2.0");
+        write_file(project.path(), composer, manifest.to_string());
+        await_reply(
+            || query(&mut server, json!({"moduleName":"Graph_Feature"})),
+            |result| result["totalEdges"] == 6,
+        );
+
+        let added = write_file(
+            project.path(),
+            "src/app/code/Graph/Added/etc/module.xml",
+            r#"<config><module name="Graph_Added"><sequence><module name="Graph_Core"/></sequence></module></config>"#,
+        );
+        await_reply(
+            || {
+                query(
+                    &mut server,
+                    json!({"moduleName":"Graph_Core","direction":"dependents"}),
+                )
+            },
+            |result| result["totalEdges"] == 4,
+        );
+        fs::remove_file(added).unwrap();
+        await_reply(
+            || {
+                query(
+                    &mut server,
+                    json!({"moduleName":"Graph_Core","direction":"dependents"}),
+                )
+            },
+            |result| result["totalEdges"] == 3,
+        );
+        write_file(project.path(), composer, "{broken");
+        let broken = await_reply(
+            || query(&mut server, json!({"moduleName":"Graph_Feature"})),
+            |result| result["status"] == "partial",
+        );
+        assert_eq!(broken["totalEdges"], 2, "{broken}");
+        assert_eq!(broken["problems"][0]["code"], "invalid_json");
+        assert_eq!(broken["declarations"][0]["composerStatus"], "invalid");
+        drop(server);
+
+        let mut reopened = Mcp::start(project.path(), state.path());
+        reopened.initialize();
+        assert_eq!(
+            query(&mut reopened, json!({"moduleName":"Graph_Feature"})),
+            broken
+        );
+        assert_eq!(reopened.module("Graph_Feature")["total"], 1);
+    }
+
+    #[test]
+    fn preserves_quoted_utf16_spans_and_rejects_ambiguous_metadata() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let xml = "src/app/code/Test/Feature/etc/module.xml";
+        let composer = "src/app/code/Test/Feature/composer.json";
+        let xml_body = "<config><!-- 🌱 -->\r\n<module name='Test_Feature'><sequence><module name='Test_&#84;arget'/><module/></sequence></module></config>";
+        write_file(project.path(), xml, xml_body);
+        write_module(project.path(), "src/app/code/Test/Target", "Test_Target");
+        // Parent Composer metadata provides no package ownership for the target module.
+        write_file(
+            project.path(),
+            "src/app/code/Test/composer.json",
+            r#"{"name":"test/parent"}"#,
+        );
+        let composer_body = "{\"description\":\"🌱\",\r\n\"name\":\"test/feature\",\"require\":{\"test/parent\":\"^1.0 || ^2.0\"},\"require-dev\":{\"dup/pkg\":\"*\",\"dup/pkg\":\"^2.0\"}}";
+        write_file(project.path(), composer, composer_body);
+        let mut server = start(&project, &state);
+        let result = query(&mut server, json!({"moduleName":"Test_Feature"}));
+        assert_eq!(result["status"], "partial", "{result}");
+        assert_eq!(result["totalEdges"], 2);
+        assert_eq!(result["declarations"][0]["composerStatus"], "partial");
+        assert!(
+            result["problems"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|problem| problem["code"] == "invalid_requirements")
+        );
+        assert!(
+            result["problems"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|problem| problem["code"] == "invalid_sequence")
+        );
+        let edges = result["edges"].as_array().unwrap();
+        assert_eq!(edges[0]["versionConstraint"], "^1.0 || ^2.0");
+        assert_eq!(edges[0]["targetModules"], json!([]));
+        assert_eq!(edges[1]["toModule"], "Test_Target");
+        assert_eq!(edges[1]["targetDeclared"], true);
+
+        for (location, body, span) in [
+            (&edges[0]["source"], composer_body, "\"test/parent\""),
+            (
+                &edges[0]["constraintSource"],
+                composer_body,
+                "\"^1.0 || ^2.0\"",
+            ),
+            (&edges[1]["source"], xml_body, "'Test_&#84;arget'"),
+        ] {
+            let body = body.replace("\r\n", "\n");
+            let start = body.find(span).unwrap();
+            assert_eq!(
+                location["startOffset"],
+                body[..start].encode_utf16().count()
+            );
+            assert_eq!(
+                location["endOffset"],
+                body[..start + span.len()].encode_utf16().count()
+            );
+            assert_eq!(location["line"], 2);
+            assert_eq!(
+                location["column"],
+                body[..start]
+                    .rsplit('\n')
+                    .next()
+                    .unwrap()
+                    .encode_utf16()
+                    .count()
+                    + 1
+            );
+        }
+        write_file(
+            project.path(),
+            composer,
+            r#"{"name":"test/feature","name":"other/name","require":{"php":"*"} }"#,
+        );
+        let duplicate = await_reply(
+            || query(&mut server, json!({"moduleName":"Test_Feature"})),
+            |result| {
+                result["problems"].as_array().is_some_and(|problems| {
+                    problems
+                        .iter()
+                        .any(|problem| problem["code"] == "ambiguous_composer")
+                })
+            },
+        );
+        assert_eq!(duplicate["declarations"][0]["composerStatus"], "invalid");
+        assert_eq!(duplicate["totalEdges"], 1);
+    }
+    #[test]
+    fn resolves_ambiguous_package_candidates_and_marks_self_edges_both_ways() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        for (dir, name) in [("First", "Test_First"), ("Alias", "Test_Alias")] {
+            write_module(root, &format!("src/app/code/Test/{dir}"), name);
+            write_file(
+                root,
+                &format!("src/app/code/Test/{dir}/composer.json"),
+                r#"{"name":"test/shared","require":{"test/shared":"*"}}"#,
+            );
+        }
+        let mut server = start(&project, &state);
+        let outgoing = query(
+            &mut server,
+            json!({"moduleName":"Test_First","direction":"dependencies"}),
+        );
+        assert_eq!(outgoing["totalEdges"], 1);
+        assert_eq!(outgoing["edges"][0]["direction"], "both");
+        assert_eq!(
+            outgoing["edges"][0]["targetModules"],
+            json!(["Test_Alias", "Test_First"])
+        );
+        let incoming = query(
+            &mut server,
+            json!({"moduleName":"Test_First","direction":"dependents"}),
+        );
+        assert_eq!(incoming["totalEdges"], 2);
+        assert_eq!(incoming["edges"][0]["fromModule"], "Test_Alias");
+        assert_eq!(incoming["edges"][0]["direction"], "dependent");
+        assert_eq!(incoming["edges"][1]["direction"], "both");
+
+        write_file(
+            root,
+            "src/app/code/Test/Alias/composer.json",
+            r#"{"name":"test/other","require":{"test/shared":"*"}}"#,
+        );
+        let remapped = await_reply(
+            || {
+                query(
+                    &mut server,
+                    json!({"moduleName":"Test_First","direction":"dependencies"}),
+                )
+            },
+            |result| result["edges"][0]["targetModules"] == json!(["Test_First"]),
+        );
+        assert_eq!(remapped["edges"][0]["direction"], "both");
+        assert_eq!(
+            query(
+                &mut server,
+                json!({"moduleName":"Test_Alias","direction":"dependents"})
+            )["totalEdges"],
+            0
+        );
+    }
+
+    #[test]
+    fn oversized_and_malformed_sources_report_partial_coverage() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, "src/app/code/Test/Valid", "Test_Valid");
+        write_file(
+            root,
+            "src/app/code/Test/Valid/composer.json",
+            r#"{"require":{"php":5,"ext-json":"*"},"require-dev":[1,2]}"#,
+        );
+        write_file(
+            root,
+            "src/app/code/Test/Broken/etc/module.xml",
+            "<config><module name='Test_Broken'></config>",
+        );
+        write_file(
+            root,
+            "src/app/code/Test/Large/etc/module.xml",
+            " ".repeat(262_145),
+        );
+        let mut server = start(&project, &state);
+        let report = query(&mut server, json!({"moduleName":"Test_Valid"}));
+        assert_eq!(report["status"], "partial", "{report}");
+        assert_eq!(report["totalEdges"], 1);
+        assert!(report["edges"][0]["fromPackage"].is_null());
+        let codes = report["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["code"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            codes,
+            [
+                "file_too_large",
+                "invalid_requirement",
+                "invalid_requirements",
+                "invalid_xml",
+                "missing_package_name"
+            ]
+            .into_iter()
+            .collect()
+        );
+        write_file(
+            root,
+            "src/app/code/Test/Valid/composer.json",
+            " ".repeat(262_145),
+        );
+        let report = await_reply(
+            || query(&mut server, json!({"moduleName":"Test_Valid"})),
+            |result| result["totalEdges"] == 0,
+        );
+        assert_eq!(report["declarations"][0]["composerStatus"], "invalid");
+        assert!(
+            report["problems"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["code"] == "file_too_large"
+                    && row["path"] == "src/app/code/Test/Valid/composer.json")
+        );
     }
 }

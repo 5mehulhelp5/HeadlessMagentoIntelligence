@@ -133,7 +133,7 @@ pub(crate) fn composer_manifest(project: &Path, magento: &Path) -> io::Result<Op
     Ok(confined_target(project, &magento.join("composer.json"))?.filter(|path| path.is_file()))
 }
 
-fn source_target(
+pub(crate) fn source_target(
     project: &Path,
     magento: &Path,
     path: &Path,
@@ -261,16 +261,19 @@ pub(crate) fn modules(
     Ok(files)
 }
 
-pub(crate) fn declarations(bytes: &[u8]) -> Result<Vec<(String, Range<usize>)>> {
-    let xml = std::str::from_utf8(bytes)?;
-    let document = Document::parse_with_options(
+pub(crate) fn parse_module_xml(xml: &str) -> Result<Document<'_>, roxmltree::Error> {
+    Document::parse_with_options(
         xml,
         ParsingOptions {
             allow_dtd: false,
             nodes_limit: 50_000,
             ..ParsingOptions::default()
         },
-    )?;
+    )
+}
+
+pub(crate) fn declarations(bytes: &[u8]) -> Result<Vec<(String, Range<usize>)>> {
+    let document = parse_module_xml(std::str::from_utf8(bytes)?)?;
     let root = document.root_element();
     let mut declarations = Vec::new();
     let mut seen = BTreeSet::new();

@@ -104,7 +104,7 @@ impl Tool {
                 &[],
             ),
             Self::Inspect => (
-                "Read Magento module declarations. Modes: help, detailed_schema, query. The module query supports text or JSON with source records, path filtering and pagination.",
+                "Inspect Magento module declarations and dependencies. Use help, detailed_schema, or query. Use module for text or JSON module lookup and module_dependencies for JSON sequence ordering and Composer requirements.",
                 json!({"mode":{"type":"string"}, "queryType":{"type":"string"},
                     "parametersJson":{"type":"string"}}),
                 &["mode"],
