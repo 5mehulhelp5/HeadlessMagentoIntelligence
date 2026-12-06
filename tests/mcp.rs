@@ -7144,6 +7144,200 @@ mod js_config {
     }
 
     #[test]
+    fn qualified_js_candidates_include_registered_sources_and_theme_overrides() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, MODULE, "Foo_Bar2");
+        let original = format!("{MODULE}/view/frontend/web/js/item.js");
+        let theme = "src/app/design/frontend/Custom/Shop/Foo_Bar2/web/js/item.js";
+        let inferred = "src/vendor/foo/module-bar2/view/frontend/web/js/item.js";
+        for path in [original.as_str(), theme, inferred] {
+            write_file(root, path, "define([], () => null);");
+        }
+        write_file(
+            root,
+            CONFIG,
+            "var config = {paths: {itemAlias: 'Foo_Bar2/js/item'}};",
+        );
+        let mut server = start(&project, &state);
+        let reply = query(&mut server, "itemAlias", json!({}));
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(reply["records"][0]["targetFiles"], json!([original, theme]));
+        fs::remove_file(root.join(original)).unwrap();
+        await_reply(
+            || query(&mut server, "itemAlias", json!({})),
+            |result| result["records"][0]["targetFiles"] == json!([theme, inferred]),
+        );
+    }
+
+    #[test]
+    fn unqualified_js_candidates_include_theme_roots_and_library_assets() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, MODULE, "Foo_Bar2");
+        let theme = "src/app/design/frontend/Custom/Shop/web/js/custom.js";
+        let theme_override = "src/app/design/frontend/Custom/Shop/Foo_Bar2/web/js/custom.js";
+        let library = "src/lib/web/js/custom.js";
+        for path in [theme, theme_override, library] {
+            write_file(root, path, "define([], () => null);");
+        }
+        write_file(
+            root,
+            CONFIG,
+            "var config = {paths: {customAlias: 'js/custom'}};",
+        );
+        let mut server = start(&project, &state);
+        let reply = query(&mut server, "customAlias", json!({}));
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(reply["records"][0]["targetFiles"], json!([theme, library]));
+    }
+
+    #[test]
+    fn xml_template_collections_keep_the_component_context_and_value_line() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, MODULE, "Foo_Bar2");
+        let header = format!("{MODULE}/view/frontend/web/template/header.html");
+        write_file(root, &header, "<div>Header</div>");
+        write_file(
+            root,
+            LAYOUT,
+            r#"<page xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><body><referenceBlock name="checkout.root">
+<arguments><argument name="jsLayout" xsi:type="array"><item name="components" xsi:type="array">
+<item name="widget" xsi:type="array">
+<item name="component" xsi:type="string">Foo_Bar2/js/view/checkout-step</item>
+<item name="config" xsi:type="array"><item name="templates" xsi:type="array">
+    <item name="header" xsi:type="string">
+        text!Foo_Bar2/header.html
+    </item>
+    <item name="displayArea" xsi:type="string">Foo_Bar2/secondary</item>
+    <item name="flags" xsi:type="array"><item name="enabled" xsi:type="boolean">true</item></item>
+</item></item>
+</item></item></argument></arguments></referenceBlock></body></page>"#,
+        );
+        let mut server = start(&project, &state);
+        let reply = query(&mut server, "Foo_Bar2/header", json!({"path":LAYOUT}));
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(reply["total"], 1);
+        assert_eq!(
+            reply["records"][0],
+            json!({
+                "kind":"ui_template_declaration","key":"Foo_Bar2/header","value":"Foo_Bar2/header",
+                "componentName":"widget","componentJsPath":"Foo_Bar2/js/view/checkout-step",
+                "candidates":[header],"path":LAYOUT,"line":7,"module":"Foo_Bar2","area":"frontend"
+            })
+        );
+        let secondary = query(&mut server, "Foo_Bar2/secondary", json!({"path":LAYOUT}));
+        assert_eq!(
+            secondary["records"][0]["kind"], "ui_template_declaration",
+            "{secondary}"
+        );
+        assert_eq!(
+            query(&mut server, "true", json!({"path":LAYOUT}))["status"],
+            "no_matches"
+        );
+    }
+
+    #[test]
+    fn refreshes_pre_fix_js_evidence_after_reopening_the_index() {
+        use sha2::{Digest, Sha256};
+
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, MODULE, "Foo_Bar2");
+        let javascript = "define([], () => ({children: {panel: {displayArea: 'sidebar'}}}));";
+        write_file(root, SCRIPT, javascript);
+        let mut server = start(&project, &state);
+        assert_eq!(query(&mut server, "panel", json!({}))["total"], 1);
+        drop(server);
+
+        let directory = fs::read_dir(state.path().join("index-v1"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let database = fs::read_dir(directory)
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "sqlite3"))
+            .unwrap();
+        let db = rusqlite::Connection::open(database).unwrap();
+        // An older binary cached the same source bytes without the component declaration.
+        assert_eq!(
+            db.execute(
+                "DELETE FROM js_evidence WHERE source=?1 AND kind='ui_component_declaration'",
+                [SCRIPT]
+            )
+            .unwrap(),
+            1
+        );
+        db.execute(
+            "UPDATE js_source SET fingerprint=?1 WHERE path=?2",
+            rusqlite::params![Sha256::digest(javascript).as_slice(), SCRIPT],
+        )
+        .unwrap();
+        drop(db);
+
+        let mut reopened = Mcp::start(project.path(), state.path());
+        reopened.initialize();
+        let reply = query(&mut reopened, "panel", json!({}));
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(reply["records"][0]["componentName"], "panel");
+    }
+
+    #[test]
+    fn named_js_children_are_indexed_without_explicit_component_paths() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, MODULE, "Foo_Bar2");
+        write_file(
+            root,
+            SCRIPT,
+            r#"define([], () => ({defaults: {children: {
+    sidebarChild: { displayArea: 'sidebar', children: {
+        panel: { config: { template: 'Foo_Bar2/checkout-step' } }
+    }},
+    emptyChild: {},
+    explicitChild: { component: 'Foo_Bar2/js/explicit' }
+}}}));"#,
+        );
+        let mut server = start(&project, &state);
+        let reply = query(&mut server, "sidebarChild", json!({"path":SCRIPT}));
+        assert_eq!(reply["status"], "ok", "{reply}");
+        let records = reply["records"].as_array().unwrap();
+        for (name, line) in [("sidebarChild", 2), ("sidebarChild.panel", 3)] {
+            let row = records
+                .iter()
+                .find(|row| {
+                    row["kind"] == "ui_component_declaration" && row["componentName"] == name
+                })
+                .unwrap_or_else(|| panic!("Missing {name} in {reply}"));
+            assert_eq!(row["line"], line);
+            assert_eq!(row["componentJsPath"], "Foo_Bar2/js/view/checkout-step");
+            assert_eq!(row["candidates"], json!([SCRIPT]));
+        }
+        assert_eq!(
+            query(&mut server, "emptyChild", json!({}))["status"],
+            "no_matches"
+        );
+        let explicit = query(&mut server, "explicitChild", json!({}));
+        assert_eq!(explicit["total"], 1, "{explicit}");
+        assert_eq!(
+            explicit["records"][0]["componentJsPath"],
+            "Foo_Bar2/js/explicit"
+        );
+        assert!(
+            tool(&mut server, json!({"name":"sidebarChild"})).contains("ui_component_declaration")
+        );
+    }
+
+    #[test]
     fn limits_partial_sources_to_the_requested_scope_and_truncates_text() {
         let project = TempDir::new().unwrap();
         let state = TempDir::new().unwrap();

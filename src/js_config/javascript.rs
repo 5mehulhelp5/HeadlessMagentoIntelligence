@@ -30,6 +30,7 @@ impl Parsers {
             && !source.contains('\\')
             && ![
                 "component",
+                "children",
                 "template",
                 "Template",
                 "Tmpl",
@@ -329,21 +330,29 @@ fn mapping(pair: Node<'_>, source: &str) -> Option<(String, String)> {
     (!alias.trim().is_empty() && !target.trim().is_empty()).then(|| (alias, target.trim().into()))
 }
 
-fn component_context(node: Node<'_>, source: &str) -> (Option<String>, Option<String>) {
+fn collection_name(pair: Node<'_>, source: &str) -> Option<String> {
+    key(pair.parent()?.parent()?, source)
+}
+
+fn component_collection(name: &str) -> bool {
+    matches!(name, "children" | "components")
+}
+
+fn component_context(object: Node<'_>, source: &str) -> (Option<String>, Option<String>) {
     let mut names = Vec::new();
     let mut script = None;
-    let mut current = node.parent();
+    let mut current = Some(object);
     while let Some(object) = current.filter(|node| node.kind() == "object") {
         let parent = object.parent().filter(|node| node.kind() == "pair");
-        let parent_key = parent.and_then(|pair| key(pair, source));
         let path = string_property(object, "component", source);
         let child = parent
-            .and_then(|pair| pair.parent())
-            .and_then(|parent| parent.parent())
-            .and_then(|pair| key(pair, source))
-            .is_some_and(|key| matches!(key.as_str(), "children" | "components"));
+            .and_then(|pair| collection_name(pair, source))
+            .is_some_and(|name| component_collection(&name));
         if path.is_some() || child {
-            if let Some(name) = string_property(object, "name", source).or(parent_key) {
+            if let Some(name) = string_property(object, "name", source)
+                .or_else(|| parent.and_then(|pair| key(pair, source)))
+                .filter(|name| !name.trim().is_empty())
+            {
                 names.push(name);
             }
             script = script.or(path);
@@ -352,6 +361,30 @@ fn component_context(node: Node<'_>, source: &str) -> (Option<String>, Option<St
     }
     names.reverse();
     ((!names.is_empty()).then(|| names.join(".")), script)
+}
+
+fn implicit_component(pair: Node<'_>, object: Node<'_>, source: &str) -> Option<Evidence> {
+    if !collection_name(pair, source).is_some_and(|name| component_collection(&name))
+        || string_property(object, "component", source).is_some()
+        || !pairs(object)
+            .into_iter()
+            .filter_map(|pair| key(pair, source))
+            .any(|name| {
+                component_collection(&name)
+                    || template_property(&name)
+                    || matches!(name.as_str(), "component" | "config" | "displayArea")
+            })
+    {
+        return None;
+    }
+    let (name, _) = component_context(object, source);
+    let name = name?;
+    Some(usage(
+        Usage::UiComponentDeclaration,
+        &name,
+        Some(name.clone()),
+        None,
+    ))
 }
 
 fn usages(
@@ -378,27 +411,32 @@ fn usages(
                 let Some(name) = key(node, source) else {
                     continue;
                 };
-                let in_templates = node
-                    .parent()
-                    .and_then(|object| object.parent())
-                    .and_then(|pair| key(pair, source))
-                    .as_deref()
-                    == Some("templates");
-                let kind = match name.as_str() {
-                    "component" => Usage::UiComponentDeclaration,
-                    "displayArea" => Usage::DisplayArea,
-                    name if template_property(name) || in_templates => Usage::UiTemplateDeclaration,
-                    _ => continue,
-                };
                 let Some(value_node) = node.child_by_field_name("value") else {
                     continue;
+                };
+                if value_node.kind() == "object" {
+                    if let Some(evidence) = implicit_component(node, value_node, source) {
+                        out.push(offset(node.start_byte()), evidence);
+                    }
+                    continue;
+                }
+                let in_templates = collection_name(node, source).as_deref() == Some("templates");
+                let kind = match name.as_str() {
+                    _ if in_templates => Usage::UiTemplateDeclaration,
+                    "component" => Usage::UiComponentDeclaration,
+                    "displayArea" => Usage::DisplayArea,
+                    name if template_property(name) => Usage::UiTemplateDeclaration,
+                    _ => continue,
                 };
                 let Some(value) =
                     literal(value_node, source).filter(|value| !value.trim().is_empty())
                 else {
                     continue;
                 };
-                let (component_name, component_js) = component_context(node, source);
+                let (component_name, component_js) = node
+                    .parent()
+                    .map(|object| component_context(object, source))
+                    .unwrap_or_default();
                 let position = offset(value_node.start_byte() + 1);
                 if kind == Usage::UiTemplateDeclaration {
                     if let Some(alias) = template_alias(&value) {

@@ -11,6 +11,9 @@ use crate::{
     view_sources::{Inventory, Location, Source},
 };
 
+// Bump this when extraction changes so an existing index reparses unchanged sources.
+const EVIDENCE_VERSION: &[u8] = b"js-evidence-v2\0";
+
 pub(super) fn create_tables(db: &Connection) -> Result<()> {
     db.execute_batch(
         "BEGIN IMMEDIATE;
@@ -125,7 +128,12 @@ pub(super) fn reconcile(
         let bytes = input
             .target
             .and_then(|path| read_limited(path, MAX_SOURCE_BYTES).ok());
-        let fingerprint = bytes.as_ref().map(|bytes| Sha256::digest(bytes).to_vec());
+        let fingerprint = bytes.as_ref().map(|bytes| {
+            Sha256::new_with_prefix(EVIDENCE_VERSION)
+                .chain_update(bytes)
+                .finalize()
+                .to_vec()
+        });
         let previous = stale.remove(path);
         let unchanged = previous
             .as_ref()
@@ -299,7 +307,7 @@ pub(super) fn asset_paths(db: &Connection, asset: Asset, alias: &str) -> Result<
                  FROM js_source s WHERE s.is_script AND s.web_path=?1
              )
              SELECT path FROM matches
-             WHERE registered OR ((fallback OR theme) AND NOT EXISTS (SELECT 1 FROM matches WHERE registered))
+             WHERE theme OR registered OR (fallback AND NOT EXISTS (SELECT 1 FROM matches WHERE registered))
              ORDER BY path",
         )?;
         let rows = stmt.query_map(params![path, module, app_code, vendor], |row| row.get(0))?;
@@ -308,7 +316,8 @@ pub(super) fn asset_paths(db: &Connection, asset: Asset, alias: &str) -> Result<
         let path = javascript_path(alias);
         let mut stmt = db.prepare_cached(
             "SELECT path FROM js_source
-             WHERE is_script AND web_path=?1 AND module_file IS NULL AND theme IS NULL ORDER BY path",
+             WHERE is_script AND web_path=?1 AND module_file IS NULL AND module_hint IS NULL
+             ORDER BY path",
         )?;
         let rows = stmt.query_map([path], |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

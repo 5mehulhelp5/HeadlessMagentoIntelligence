@@ -20,8 +20,7 @@ pub(super) fn xml(source: &str, out: &mut Collector, expired: &dyn Fn() -> bool)
             return false;
         }
         let owner = node.ancestors().find(|&node| component_owner(node));
-        let mut add = |name, value: &str, offset| {
-            let Some(kind) = field_kind(name) else { return };
+        let mut add = |kind, value: &str, offset| {
             let value = value.trim();
             if value.is_empty() {
                 return;
@@ -34,8 +33,10 @@ pub(super) fn xml(source: &str, out: &mut Collector, expired: &dyn Fn() -> bool)
             fields.push((kind, value.to_owned(), offset, owner));
         };
         for attr in node.attributes() {
-            if attr.namespace().is_none() {
-                add(attr.name(), attr.value(), attr.range_value().start);
+            if attr.namespace().is_none()
+                && let Some(kind) = field_kind(attr.name())
+            {
+                add(kind, attr.value(), attr.range_value().start);
             }
         }
         if node
@@ -45,7 +46,21 @@ pub(super) fn xml(source: &str, out: &mut Collector, expired: &dyn Fn() -> bool)
             && let Some(child) = node.children().find(Node::is_text)
             && let Some(value) = child.text()
         {
-            add(field_name(node), value, child.range().start);
+            let in_templates = node.tag_name().name() == "item"
+                && node
+                    .parent_element()
+                    .is_some_and(|parent| field_name(parent) == "templates");
+            let kind = if in_templates {
+                Some(Usage::UiTemplateDeclaration)
+            } else {
+                field_kind(field_name(node))
+            };
+            if let Some(kind) = kind {
+                let range = child.range();
+                let text = &source[range.clone()];
+                let start = range.start + text.len() - text.trim_start().len();
+                add(kind, value, start);
+            }
         }
     }
     for (kind, value, offset, owner) in fields {
