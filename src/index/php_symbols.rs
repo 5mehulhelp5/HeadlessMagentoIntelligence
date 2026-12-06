@@ -68,7 +68,10 @@ pub(super) fn reconcile(
             .collect()
     };
     let mut stack: Vec<_> = roots.into_iter().map(Visit::Enter).collect();
+    let editable_root = magento.join("app/code");
     let mut ancestors = BTreeSet::new();
+    let mut files = BTreeMap::<PathBuf, PathBuf>::new();
+    let mut unreadable = BTreeSet::new();
     while let Some(visit) = stack.pop() {
         if expired() {
             return Ok(false);
@@ -84,7 +87,7 @@ pub(super) fn reconcile(
             Ok(Some(target)) => target,
             Ok(None) => continue,
             Err(_) => {
-                scan.update(&path, None, &expired)?;
+                unreadable.insert(path.clone());
                 continue;
             }
         };
@@ -95,7 +98,7 @@ pub(super) fn reconcile(
             let entries = fs::read_dir(&target);
             stack.push(Visit::Leave(target));
             let Ok(entries) = entries else {
-                scan.update(&path, None, &expired)?;
+                unreadable.insert(path.clone());
                 continue;
             };
             for entry in entries {
@@ -103,7 +106,7 @@ pub(super) fn reconcile(
                     return Ok(false);
                 }
                 let Ok(entry) = entry else {
-                    scan.update(&path, None, &expired)?;
+                    unreadable.insert(path.clone());
                     continue;
                 };
                 let name = entry.file_name();
@@ -115,12 +118,39 @@ pub(super) fn reconcile(
                 }
             }
         } else if php_file(&path) && target.is_file() {
-            scan.update(
-                &path,
-                read_limited(&target, MAX_SOURCE_BYTES).ok(),
-                &expired,
-            )?;
+            // Prefer a real in-scope path for navigation, then a stable logical alias.
+            match files.entry(target) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(path);
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let canonical = entry.key();
+                    let priority = |logical: &Path| {
+                        (logical != canonical, !logical.starts_with(&editable_root))
+                    };
+                    let current = entry.get();
+                    if (priority(&path), &path) < (priority(current), current) {
+                        entry.insert(path);
+                    }
+                }
+            }
         }
+    }
+    for path in unreadable {
+        if expired() {
+            return Ok(false);
+        }
+        scan.update(&path, None, &expired)?;
+    }
+    for (target, path) in files {
+        if expired() {
+            return Ok(false);
+        }
+        scan.update(
+            &path,
+            read_limited(&target, MAX_SOURCE_BYTES).ok(),
+            &expired,
+        )?;
     }
     drop(scan);
     let mut delete = db.prepare_cached("DELETE FROM php_source WHERE path=?1")?;
@@ -161,7 +191,7 @@ impl Scan<'_> {
     ) -> Result<()> {
         let path = relative(self.project, path)?;
         let fingerprint = bytes.as_ref().map(|bytes| {
-            Sha256::new_with_prefix(b"php-symbols-v1\0")
+            Sha256::new_with_prefix(b"php-symbols-v2\0")
                 .chain_update(bytes)
                 .finalize()
                 .to_vec()

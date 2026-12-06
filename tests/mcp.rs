@@ -8062,4 +8062,276 @@ throw new \Exception('Static inspection must never execute this file.');
         );
         assert_eq!(reply["records"][0]["pluginMethods"], Value::Null);
     }
+
+    #[test]
+    fn resolves_interface_overrides_in_php_inheritance_order() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, BASE, "Acme_Base");
+        write_file(
+            root,
+            PHP,
+            r#"<?php
+namespace Acme;
+interface A {}
+interface B extends A {}
+interface C extends B {}
+class Target implements C { public function save() {} }
+class PluginA { public function beforeSave() {} }
+class PluginB { public function afterSave() {} }
+"#,
+        );
+        write_file(
+            root,
+            GLOBAL,
+            r#"<config>
+<type name="Acme\A"><plugin name="shared" type="Acme\PluginA"/></type>
+<type name="Acme\B"><plugin name="shared" type="Acme\PluginB"/></type>
+</config>"#,
+        );
+        write_file(
+            root,
+            "src/app/etc/config.php",
+            "<?php return ['modules' => ['Acme_Base' => 1]];",
+        );
+        let mut server = start(&project, &state);
+        let reply = query(
+            &mut server,
+            "Acme\\Target",
+            "save",
+            json!({"effectiveArea":"global"}),
+        );
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(reply["complete"], true);
+        assert_eq!(reply["records"][0]["status"], "applies");
+        assert_eq!(reply["records"][0]["instance"], "Acme\\PluginB", "{reply}");
+        assert_eq!(reply["records"][0]["target"], "Acme\\B");
+        assert_eq!(reply["records"][0]["pluginMethods"], json!(["afterSave"]));
+        assert_eq!(reply["records"][1]["status"], "overridden");
+        assert_eq!(reply["records"][1]["target"], "Acme\\A");
+    }
+
+    #[test]
+    fn an_abstract_trait_requirement_keeps_an_inherited_public_hook() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, BASE, "Acme_Base");
+        write_file(
+            root,
+            PHP,
+            r#"<?php
+namespace Acme;
+trait Requirement { abstract protected function beforeSave(); }
+class BasePlugin {
+    public function beforeSave() {}
+}
+class Plugin extends BasePlugin { use Requirement; }
+class Target { public function save() {} }
+"#,
+        );
+        write_file(
+            root,
+            GLOBAL,
+            r#"<config><type name="Acme\Target"><plugin name="requiredHook" type="Acme\Plugin"/></type></config>"#,
+        );
+        write_file(
+            root,
+            "src/app/etc/config.php",
+            "<?php return ['modules' => ['Acme_Base' => 1]];",
+        );
+        let mut server = start(&project, &state);
+        for options in [json!({}), json!({"effectiveArea":"global"})] {
+            let reply = query(&mut server, "Acme\\Target", "save", options);
+            assert_eq!(reply["status"], "ok", "{reply}");
+            assert_eq!(reply["complete"], true);
+            assert_eq!(reply["total"], 1);
+            assert_eq!(
+                reply["records"][0]["pluginMethodLocations"],
+                json!([{"method":"beforeSave","pluginKind":"before","methodPath":PHP,"methodLine":5}]),
+            );
+        }
+        drop(server);
+        use sha2::{Digest, Sha256};
+        let index = fs::read_dir(state.path().join("index-v1"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let database = fs::read_dir(index)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "sqlite3"))
+            .unwrap();
+        let connection = rusqlite::Connection::open(database).unwrap();
+        let old_fingerprint = Sha256::new_with_prefix(b"php-symbols-v1\0")
+            .chain_update(fs::read(root.join(PHP)).unwrap())
+            .finalize()
+            .to_vec();
+        // Simulate the cached method payload before abstractness was recorded.
+        assert_eq!(
+            connection
+                .execute(
+                    "UPDATE php_source SET fingerprint=?1 WHERE path=?2",
+                    rusqlite::params![old_fingerprint, PHP],
+                )
+                .unwrap(),
+            1
+        );
+        connection.execute(
+            "UPDATE php_symbol SET payload=json_remove(payload,'$.methods[0].abstract_method') WHERE source=?1",
+            [PHP],
+        ).unwrap();
+        drop(connection);
+        let mut reopened = Mcp::start(project.path(), state.path());
+        reopened.initialize();
+        let result = query(
+            &mut reopened,
+            "Acme\\Target",
+            "save",
+            json!({"effectiveArea":"global"}),
+        );
+        assert_eq!(result["status"], "ok", "{result}");
+        assert_eq!(
+            result["records"][0]["pluginMethodLocations"][0]["methodLine"],
+            5
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn php_symbols_deduplicate_module_symlinks_and_keep_the_editable_path() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, BASE, "Acme_Base");
+        write_file(
+            root,
+            PHP,
+            r#"<?php
+namespace Acme;
+class Target { public function save() {} }
+class Plugin { public function beforeSave() {} }
+"#,
+        );
+        write_file(
+            root,
+            GLOBAL,
+            r#"<config><type name="Acme\Target"><plugin name="audited" type="Acme\Plugin"/></type></config>"#,
+        );
+        write_file(
+            root,
+            "src/app/etc/config.php",
+            "<?php return ['modules' => ['Acme_Base' => 1]];",
+        );
+        let alias = root.join("src/vendor/acme/base");
+        fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("../../app/code/Acme/Base", &alias).unwrap();
+        let mut server = start(&project, &state);
+        let options = json!({"effectiveArea":"global"});
+        let reply = query(&mut server, "Acme\\Target", "save", options.clone());
+        assert_eq!(reply["mode"], "effective", "{reply}");
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(reply["complete"], true);
+        assert_eq!(reply["records"][0]["status"], "applies");
+        assert_eq!(
+            reply["records"][0]["pluginMethodLocations"][0]["methodPath"],
+            PHP
+        );
+
+        fs::remove_file(alias).unwrap();
+        let clean = await_reply(
+            || query(&mut server, "Acme\\Target", "save", options.clone()),
+            |reply| reply["total"] == 1,
+        );
+        assert_eq!(clean["status"], "ok");
+        assert_eq!(
+            clean["records"][0]["pluginMethodLocations"][0]["methodPath"],
+            PHP
+        );
+    }
+
+    #[test]
+    fn child_sort_order_ties_keep_the_order_resolved_by_the_parent() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, BASE, "Acme_Base");
+        write_file(
+            root,
+            PHP,
+            r#"<?php
+namespace Acme;
+class ParentType { public function save() {} }
+class ChildType extends ParentType {}
+class GrandchildType extends ChildType {}
+class PluginA { public function beforeSave() {} }
+class PluginB { public function afterSave() {} }
+class PluginC { public function aroundSave() {} }
+"#,
+        );
+        write_file(
+            root,
+            GLOBAL,
+            r#"<config>
+<type name="Acme\ParentType">
+    <plugin name="A" type="Acme\PluginA" sortOrder="20"/>
+    <plugin name="B" type="Acme\PluginB" sortOrder="10"/>
+</type>
+<type name="Acme\ChildType">
+    <plugin name="A" sortOrder="10"/>
+    <plugin name="C" type="Acme\PluginC" sortOrder="10"/>
+</type>
+<type name="Acme\GrandchildType">
+    <plugin name="B" sortOrder="10"/>
+</type>
+</config>"#,
+        );
+        write_file(
+            root,
+            "src/app/etc/config.php",
+            "<?php return ['modules' => ['Acme_Base' => 1]];",
+        );
+        let mut server = start(&project, &state);
+        for (class, expected) in [
+            ("Acme\\ParentType", vec!["B", "A"]),
+            ("Acme\\ChildType", vec!["B", "A", "C"]),
+            ("Acme\\GrandchildType", vec!["B", "A", "C"]),
+        ] {
+            let reply = query(
+                &mut server,
+                class,
+                "save",
+                json!({"effectiveArea":"global"}),
+            );
+            assert_eq!(reply["status"], "ok", "{reply}");
+            assert_eq!(reply["complete"], true);
+            let applied: Vec<_> = reply["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["status"] == "applies")
+                .map(|row| row["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(applied, expected, "{reply}");
+        }
+        let page1 = query(
+            &mut server,
+            "Acme\\ChildType",
+            "save",
+            json!({"effectiveArea":"global","limit":1}),
+        );
+        assert_eq!(page1["records"][0]["name"], "B", "{page1}");
+        let page2 = query(
+            &mut server,
+            "Acme\\ChildType",
+            "save",
+            json!({
+                "effectiveArea":"global","limit":1,"cursor":page1["nextCursor"]
+            }),
+        );
+        assert_eq!(page2["records"][0]["name"], "A", "{page2}");
+    }
 }

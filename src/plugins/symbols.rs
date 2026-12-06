@@ -58,7 +58,7 @@ impl<'a> Symbols<'a> {
                     .into_values()
                     .filter_map(|member| {
                         let kind = hook_kind(&member.name, method)?;
-                        member.public.then_some(Hook {
+                        (member.public && !member.abstract_method).then_some(Hook {
                             method: member.name,
                             plugin_kind: kind,
                             method_path: member.path,
@@ -123,13 +123,30 @@ impl<'a> Symbols<'a> {
                         &mut declarations,
                     )?;
                     for (key, member) in declarations {
-                        if trait_methods.insert(key, member).is_some() {
-                            hooks.incomplete.insert(item.path.clone());
+                        use std::collections::btree_map::Entry;
+                        match trait_methods.entry(key) {
+                            Entry::Vacant(slot) => {
+                                slot.insert(member);
+                            }
+                            Entry::Occupied(mut slot) if !member.abstract_method => {
+                                if !slot.get().abstract_method {
+                                    hooks.incomplete.insert(item.path.clone());
+                                }
+                                slot.insert(member);
+                            }
+                            Entry::Occupied(_) => {}
                         }
                     }
                 }
             }
-            methods.extend(trait_methods);
+            for (key, member) in trait_methods {
+                if member.abstract_method {
+                    // A trait requirement preserves a concrete implementation from the parent.
+                    methods.entry(key).or_insert(member);
+                } else {
+                    methods.insert(key, member);
+                }
+            }
             for method in &item.symbol.methods {
                 methods.insert(
                     method.name.to_ascii_lowercase(),
@@ -138,6 +155,7 @@ impl<'a> Symbols<'a> {
                         path: item.path.clone(),
                         line: method.line,
                         public: method.public,
+                        abstract_method: method.abstract_method,
                     },
                 );
             }
@@ -159,6 +177,7 @@ struct Member {
     path: String,
     line: usize,
     public: bool,
+    abstract_method: bool,
 }
 
 #[derive(Default)]
@@ -249,7 +268,8 @@ impl Hierarchy {
                 self.visit(symbols, interface, Some(&item.path), active)?;
                 if let Some(interface) = self.types.get(&interface.to_ascii_lowercase()) {
                     direct.push(interface.name.clone());
-                    inherited.extend(interface.interfaces.iter().cloned());
+                    // PHP appends each direct interface's inherited interfaces in reverse.
+                    inherited.extend(interface.interfaces.iter().rev().cloned());
                 }
             }
             let base = base_key.as_ref().and_then(|base| self.types.get(base));

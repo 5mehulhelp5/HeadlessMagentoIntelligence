@@ -35,6 +35,7 @@ pub(crate) struct Method {
     pub name: String,
     pub line: usize,
     pub public: bool,
+    pub abstract_method: bool,
 }
 
 pub(crate) struct Located {
@@ -257,6 +258,7 @@ fn symbol(
                 name,
                 line: method.start_position().row + 1,
                 public,
+                abstract_method: method.child_by_field_name("body").is_none(),
             })
         })
         .collect();
