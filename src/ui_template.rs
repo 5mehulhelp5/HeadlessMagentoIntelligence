@@ -43,10 +43,13 @@ impl<'a> Request<'a> {
     }
 
     pub(crate) fn qualified(&self) -> Option<(&str, &str)> {
-        self.normalized
-            .split_once('/')
-            .filter(|(module, _)| module_name(module))
+        qualified(&self.normalized)
     }
+}
+
+pub(crate) fn qualified(path: &str) -> Option<(&str, &str)> {
+    path.split_once('/')
+        .filter(|(module, _)| module_name(module))
 }
 
 fn module_name(name: &str) -> bool {

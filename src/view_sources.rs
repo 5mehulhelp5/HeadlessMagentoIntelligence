@@ -45,6 +45,7 @@ pub(crate) struct Inventory {
     pub layouts: BTreeMap<String, File>,
     pub components: BTreeMap<String, File>,
     pub templates: templates::Inventory,
+    pub requirejs: BTreeMap<String, File>,
 }
 
 #[derive(Clone, Copy)]
@@ -194,6 +195,32 @@ impl Scan<'_> {
         location: &Location,
         fallback_root: Option<&str>,
     ) -> Result<()> {
+        let config = root.join("requirejs-config.js");
+        let target = match self.target(&config) {
+            Ok(Some(target)) if target.is_file() => Some(target),
+            Ok(_) => None,
+            Err(_) => {
+                self.inventory.requirejs.insert(
+                    relative(self.project, &config)?,
+                    File {
+                        target: None,
+                        name: None,
+                        location: location.clone(),
+                    },
+                );
+                None
+            }
+        };
+        if let Some(target) = target {
+            self.inventory.requirejs.insert(
+                relative(self.project, &config)?,
+                File {
+                    target: Some(target),
+                    name: None,
+                    location: location.clone(),
+                },
+            );
+        }
         self.web_templates(&root.join("web"), location, fallback_root)?;
         self.files(&root.join("ui_component"), location, Kind::Component)?;
         for dir in LAYOUT_DIRS {

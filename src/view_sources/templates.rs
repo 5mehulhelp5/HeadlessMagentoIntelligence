@@ -13,10 +13,12 @@ use super::{Location, Scan};
 #[derive(Default)]
 pub(crate) struct Inventory {
     pub files: BTreeMap<String, File>,
+    pub scripts: BTreeMap<String, File>,
     pub incomplete: BTreeSet<String>,
 }
 
 pub(crate) struct File {
+    pub target: PathBuf,
     pub web_path: String,
     pub location: Location,
     pub fallback_root: Option<String>,
@@ -84,7 +86,7 @@ impl Scan<'_> {
                         Ok(entry) => {
                             let name = entry.file_name();
                             if name.to_str().is_some()
-                                && (is_html(Path::new(&name))
+                                && (is_web_source(Path::new(&name))
                                     || !matches!(entry.file_type(), Ok(kind) if !kind.is_dir() && !kind.is_symlink()))
                             {
                                 pending.push(Visit::Enter(path.join(name)));
@@ -98,10 +100,19 @@ impl Scan<'_> {
                         }
                     }
                 }
-            } else if path != root && is_html(&path) && target.is_file() {
-                self.inventory.templates.files.insert(
+            } else if path != root && is_web_source(&path) && target.is_file() {
+                let files = if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
+                {
+                    &mut self.inventory.templates.scripts
+                } else {
+                    &mut self.inventory.templates.files
+                };
+                files.insert(
                     relative(self.project, &path)?,
                     File {
+                        target,
                         web_path: relative(root, &path)?,
                         location: location.clone(),
                         fallback_root: fallback_root.map(str::to_owned),
@@ -113,7 +124,7 @@ impl Scan<'_> {
     }
 }
 
-fn is_html(path: &Path) -> bool {
+fn is_web_source(path: &Path) -> bool {
     path.extension()
-        .is_some_and(|extension| extension == "html")
+        .is_some_and(|extension| extension == "html" || extension.eq_ignore_ascii_case("js"))
 }

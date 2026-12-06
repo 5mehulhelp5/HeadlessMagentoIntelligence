@@ -7,6 +7,7 @@ mod discovery;
 mod exclusions;
 mod index;
 mod inspect;
+mod js_config;
 mod layout;
 mod magerun;
 mod maintenance;

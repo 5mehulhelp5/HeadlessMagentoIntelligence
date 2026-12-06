@@ -23,6 +23,7 @@ use crate::{
 mod acl_menu;
 mod dependencies;
 mod di;
+mod js_config;
 mod layout;
 mod observers;
 mod refresh;
@@ -239,6 +240,7 @@ impl Index {
         );",
         )?;
         dependencies::create_tables(&connection)?;
+        js_config::create_tables(&connection)?;
         acl_menu::create_tables(&connection)?;
         di::create_tables(&connection)?;
         layout::create_tables(&connection)?;
@@ -426,7 +428,8 @@ impl Index {
         }
         dependencies.finish()?;
         let expired = || started.elapsed() >= timeout;
-        if !layout::reconcile(&tx, views.layouts, expired)?
+        if !js_config::reconcile(&tx, &views, expired)?
+            || !layout::reconcile(&tx, views.layouts, expired)?
             || !ui_component::reconcile(&tx, views.components, expired)?
             || !ui_template::reconcile(&tx, views.templates, expired)?
         {
@@ -513,6 +516,24 @@ impl Index {
         Vec<crate::ui_component::IncompleteSource>,
     )> {
         ui_component::query(&self.connection, key)
+    }
+
+    pub(crate) fn js_config(
+        &self,
+        key: &str,
+    ) -> Result<(
+        Vec<crate::js_config::Record>,
+        Vec<crate::js_config::Incomplete>,
+    )> {
+        js_config::query(&self.connection, key)
+    }
+
+    pub(crate) fn js_asset_paths(
+        &self,
+        asset: crate::js_config::Asset,
+        alias: &str,
+    ) -> Result<Vec<String>> {
+        js_config::asset_paths(&self.connection, asset, alias)
     }
 
     pub(crate) fn ui_templates(
