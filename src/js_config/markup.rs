@@ -3,11 +3,9 @@ use std::collections::HashMap;
 use roxmltree::Node;
 use tree_sitter::Node as HtmlNode;
 
-use super::{
-    Collector, Parsers, Usage,
-    javascript::{contents, nodes, tree},
-    template_alias, template_property, usage,
-};
+use crate::syntax::{contents, nodes, tree};
+
+use super::{Collector, Parsers, Usage, template_alias, template_property, usage};
 
 pub(super) fn xml(source: &str, out: &mut Collector, expired: &dyn Fn() -> bool) -> bool {
     let Ok(document) = crate::discovery::parse_xml(source) else {

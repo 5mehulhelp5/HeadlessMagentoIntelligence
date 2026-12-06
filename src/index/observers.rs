@@ -265,16 +265,7 @@ pub(super) fn query(db: &Connection, event: &str, effective: bool) -> Result<Sna
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let order = if effective {
-        let modules: Option<String> = db.query_row(
-            "SELECT modules FROM observer_order WHERE id = 1",
-            [],
-            |row| row.get(0),
-        )?;
-        modules.as_deref().map(serde_json::from_str).transpose()?
-    } else {
-        None
-    };
+    let order = if effective { module_order(db)? } else { None };
     let events = if order.is_some() {
         event_origins(db, &query)?
     } else {
@@ -286,6 +277,15 @@ pub(super) fn query(db: &Connection, event: &str, effective: bool) -> Result<Sna
         incomplete,
         order,
     })
+}
+
+pub(super) fn module_order(db: &Connection) -> Result<Option<observers::ModuleOrder>> {
+    let modules: Option<String> = db.query_row(
+        "SELECT modules FROM observer_order WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(modules.as_deref().map(serde_json::from_str).transpose()?)
 }
 
 fn event_origins(db: &Connection, query: &str) -> Result<Vec<EventOrigin>> {

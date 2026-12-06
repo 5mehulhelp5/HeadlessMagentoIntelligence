@@ -13,7 +13,7 @@ I started this project for my own Magento work. It's a work in progress, and if 
 
 ## Rust preview
 
-The Rust preview serves `magento_inspect` with `module`, `module_dependencies`, `di_config`, `observers_for_event`, `layout_entities`, `ui_component`, `ui_template`, `acl_or_menu`, and `js_config`, `magento_diagnostics`, `configure_magento_project`, `get_magento_root_path`, `get_magento_indexing_exclusions`, `configure_magento_indexing_exclusions`, `describe_magento_cli_environment`, `magento_intelligence`, `magento_magerun`, `magento_maintenance`, and `magento_skills` over MCP stdio. Inspection queries use an SQLite index.
+The Rust preview serves `magento_inspect` with `module`, `module_dependencies`, `di_config`, `plugins_for_method`, `observers_for_event`, `layout_entities`, `ui_component`, `ui_template`, `acl_or_menu`, and `js_config`, `magento_diagnostics`, `configure_magento_project`, `get_magento_root_path`, `get_magento_indexing_exclusions`, `configure_magento_indexing_exclusions`, `describe_magento_cli_environment`, `magento_intelligence`, `magento_magerun`, `magento_maintenance`, and `magento_skills` over MCP stdio. Inspection queries use an SQLite index.
 
 Build with Rust 1.89 or newer.
 
@@ -31,6 +31,8 @@ The module preview discovers declarations in the configured root, `app/code`, an
 Use `magento_inspect` with `queryType: "module_dependencies"` and `parametersJson: "{\"moduleName\":\"Magento_Catalog\",\"direction\":\"dependents\"}"` to find inbound module sequence and Composer references. Results include project-relative source ranges and package mappings from Composer manifests located directly at module roots.
 
 Use `di_config` with `parametersJson: "{\"className\":\"Magento\\\\Catalog\\\\Model\\\\Product\",\"format\":\"json\"}"` to look up declared preferences, types, argument names, virtual types, and plugins. The query searches `app/etc/di.xml` and global and area `di.xml` files in the configured module roots. Filter JSON results by module, area, or path.
+
+Use `plugins_for_method` with `className` and `methodName` to trace public PHP interception hooks to their DI declarations and saved source locations. Set `effectiveArea` to merge configuration in enabled module and PHP inheritance order. JSON records include hook locations, override and disable evidence, and incomplete coverage when relevant symbols or module order are unavailable.
 
 Use `observers_for_event` with `parametersJson: "{\"eventName\":\"catalog_product_save_after\",\"effectiveArea\":\"frontend\",\"format\":\"json\"}"` to see which observer declarations apply in an area. Skip `effectiveArea` to list declarations. The query reads the module order from the literal array in `app/etc/config.php` and reports candidates with incomplete coverage when that order is unavailable.
 

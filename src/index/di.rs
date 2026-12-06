@@ -194,17 +194,52 @@ pub(super) fn query(db: &Connection, key: &str) -> Result<(Vec<Record>, Vec<Sour
             declaration: serde_json::from_str(&payload)?,
         });
     }
+    Ok((records, unreadable(db, false, false)?))
+}
+
+pub(super) fn plugin_declarations(
+    db: &Connection,
+    subjects: &[String],
+    effective: bool,
+) -> Result<(Vec<Record>, Vec<Source>)> {
     let mut stmt = db.prepare_cached(
-        "SELECT s.path, s.area,
+        "SELECT s.path, CASE WHEN s.module_file IS NULL THEN 'primary' ELSE s.area END,
+                (SELECT m.name FROM module m WHERE m.source=s.module_file ORDER BY m.start_byte LIMIT 1),
+                d.id, d.line, d.payload
+         FROM di_declaration d JOIN di_source s ON s.path=d.source
+         WHERE d.lookup_key=?1 AND d.kind='plugin'
+         ORDER BY s.path,d.line,d.id",
+    )?;
+    let mut records = Vec::new();
+    for subject in subjects {
+        let mut rows = stmt.query([subject])?;
+        while let Some(row) = rows.next()? {
+            let payload: String = row.get(5)?;
+            records.push(Record {
+                id: row.get(3)?,
+                source: read_source(row)?,
+                line: row.get(4)?,
+                role: None,
+                declaration: serde_json::from_str(&payload)?,
+            });
+        }
+    }
+    Ok((records, unreadable(db, effective, true)?))
+}
+
+fn unreadable(db: &Connection, effective: bool, primary: bool) -> Result<Vec<Source>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT s.path, CASE WHEN ?2 AND s.module_file IS NULL THEN 'primary' ELSE s.area END,
                 (SELECT m.name FROM module m WHERE m.source = s.module_file ORDER BY m.start_byte LIMIT 1)
          FROM di_source s
-         WHERE NOT s.readable
+         WHERE NOT s.readable OR (?1 AND EXISTS (
+             SELECT 1 FROM source m WHERE m.path = s.module_file AND m.status != 'ok'
+         ))
          ORDER BY s.path",
     )?;
-    let incomplete = stmt
-        .query_map([], read_source)?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok((records, incomplete))
+    Ok(stmt
+        .query_map([effective, primary], read_source)?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 fn read_source(row: &rusqlite::Row<'_>) -> rusqlite::Result<Source> {
