@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     acl_menu, dependencies, di, discovery, exclusions,
     index::{Index, ModuleMatch},
-    layout, observers,
+    js_config, layout, observers,
     project::{Project, Settings},
     ui_component, ui_template,
     view_sources::Source as ViewSource,
@@ -41,6 +41,7 @@ Queries:
 - `observers_for_event`: Find observer declarations by full or partial Magento event name and resolve area overrides.
 - `layout_entities`: Find layout handles, block names, and container names.
 - `ui_component`: Find UI component XML definitions by component file name.
+- `js_config`: Find literal RequireJS and UI component, template, and region declarations.
 - `ui_template`: Resolve a literal UI template alias to candidate HTML files.
 - `acl_or_menu`: Find ACL resources and admin menu entries by identifier.
 
@@ -79,6 +80,7 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
                 observers::NAME => observers::SCHEMA.into(),
                 layout::NAME => layout::SCHEMA.into(),
                 ui_component::NAME => ui_component::SCHEMA.into(),
+                js_config::NAME => js_config::SCHEMA.into(),
                 ui_template::NAME => ui_template::SCHEMA.into(),
                 acl_menu::NAME => acl_menu::SCHEMA.into(),
                 _ => unsupported(&kind).1,
@@ -105,7 +107,12 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
     }
     if matches!(
         kind.as_str(),
-        observers::NAME | di::NAME | layout::NAME | ui_component::NAME | acl_menu::NAME
+        observers::NAME
+            | di::NAME
+            | layout::NAME
+            | ui_component::NAME
+            | js_config::NAME
+            | acl_menu::NAME
     ) {
         return inspect_source(project, &parameters, &format, &kind);
     }
@@ -231,7 +238,7 @@ fn inspect_source(project: &mut Project, parameters: &Value, format: &str, kind:
     let structured = format == "json";
     let parameter = match kind {
         di::NAME => "className",
-        layout::NAME | ui_component::NAME => "name",
+        layout::NAME | ui_component::NAME | js_config::NAME => "name",
         acl_menu::NAME => "identifier",
         _ => "eventName",
     };
@@ -255,6 +262,16 @@ fn inspect_source(project: &mut Project, parameters: &Value, format: &str, kind:
             Some(&options),
             "invalid_request",
             &message,
+        );
+    }
+    if kind == js_config::NAME && (query.len() > 4096 || query.contains('\0')) {
+        return respond_error(
+            structured,
+            kind,
+            &query,
+            Some(&options),
+            "invalid_request",
+            "name must be at most 4096 bytes and contain no NUL characters.",
         );
     }
     let (settings, root) = match configured_project(project) {
@@ -281,6 +298,7 @@ fn inspect_source(project: &mut Project, parameters: &Value, format: &str, kind:
         di::NAME => render_di(index, &query, &options, structured, &identity),
         layout::NAME => render_layout(index, &query, &options, structured, &identity),
         ui_component::NAME => render_ui_components(index, &query, &options, structured, &identity),
+        js_config::NAME => render_js_config(index, &query, &options, structured, &identity),
         acl_menu::NAME => render_acl_menu(index, &query, &options, structured, &identity),
         _ => render_observers(index, &query, &options, structured, &identity),
     }
@@ -614,6 +632,77 @@ fn render_ui_components(
     )
 }
 
+fn render_js_config(
+    index: &Index,
+    query: &str,
+    options: &Options,
+    structured: bool,
+    identity: &(PathBuf, PathBuf),
+) -> String {
+    let kind = js_config::NAME;
+    let key = query.to_lowercase();
+    let unavailable = |error: anyhow::Error| {
+        respond_error(
+            structured,
+            kind,
+            query,
+            Some(options),
+            "unavailable",
+            &error.to_string(),
+        )
+    };
+    let (mut records, incomplete) = match index.js_config(&key) {
+        Ok(result) => result,
+        Err(error) => return unavailable(error),
+    };
+    records.retain(|row| options.matches_view_source(&row.source));
+    let incomplete: Vec<_> = incomplete
+        .iter()
+        .filter(|item| options.matches_unreadable_view_source(&item.source, item.directory))
+        .map(|item| item.source.path.as_str())
+        .collect();
+    if !structured {
+        return js_config::render_text(
+            query,
+            &records,
+            !incomplete.is_empty(),
+            DEFAULT_LIMIT,
+            TEXT_TRUNCATED_HINT,
+        );
+    }
+    // Include candidates in the cursor fingerprint so candidate-only edits invalidate a page.
+    let mut candidates = std::collections::HashMap::<_, Vec<String>>::new();
+    let records: anyhow::Result<Vec<_>> = records
+        .iter()
+        .map(|record| {
+            record.json(|asset, alias| {
+                use std::collections::hash_map::Entry;
+                match candidates.entry((asset, alias.to_owned())) {
+                    Entry::Occupied(entry) => Ok(entry.get().clone()),
+                    Entry::Vacant(entry) => {
+                        Ok(entry.insert(index.js_asset_paths(asset, alias)?).clone())
+                    }
+                }
+            })
+        })
+        .collect();
+    match records {
+        Ok(records) => DeclarationQuery {
+            kind,
+            query,
+            key: &key,
+        }
+        .render(
+            options,
+            identity,
+            &records,
+            &incomplete,
+            js_config::INCOMPLETE,
+        ),
+        Err(error) => unavailable(error),
+    }
+}
+
 struct DeclarationQuery<'a> {
     kind: &'static str,
     query: &'a str,
@@ -732,6 +821,9 @@ fn normalize_type(raw: &str) -> String {
     match kind.as_str() {
         "magento_module" | "modules" => QUERY_TYPE.into(),
         "di" | "di_for_class" => di::NAME.into(),
+        "js" | "requirejs" | "requirejs_config" | "js_mixins" | "js_mixin" => {
+            js_config::NAME.into()
+        }
         "plugins" | "plugin_method" => "plugins_for_method".into(),
         "observers" | "event_observers" => observers::NAME.into(),
         "layout" => layout::NAME.into(),
@@ -744,16 +836,16 @@ fn normalize_type(raw: &str) -> String {
 fn unsupported(kind: &str) -> (&'static str, String) {
     match kind {
         "" => ("invalid_request", MISSING_TYPE.into()),
-        "plugins_for_method" | "js_config" => (
+        "plugins_for_method" => (
             "unavailable",
             format!(
-                "Query `{kind}` is unavailable in this host. Available queries: module, module_dependencies, di_config, observers_for_event, layout_entities, ui_component, ui_template, acl_or_menu."
+                "Query `{kind}` is unavailable in this host. Available queries: module, module_dependencies, di_config, observers_for_event, layout_entities, ui_component, ui_template, acl_or_menu, js_config."
             ),
         ),
         _ => (
             "invalid_request",
             format!(
-                "Unknown queryType `{kind}`. Supported values: module, module_dependencies, di_config, observers_for_event, layout_entities, ui_component, ui_template, acl_or_menu. Call magento_inspect with mode `help` for the compact query catalog."
+                "Unknown queryType `{kind}`. Supported values: module, module_dependencies, di_config, observers_for_event, layout_entities, ui_component, ui_template, acl_or_menu, js_config. Call magento_inspect with mode `help` for the compact query catalog."
             ),
         ),
     }

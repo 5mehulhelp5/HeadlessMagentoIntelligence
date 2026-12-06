@@ -93,7 +93,25 @@ fn paths(db: &Connection, sql: &str) -> Result<BTreeSet<String>> {
 }
 
 pub(super) fn query(db: &Connection, request: &Request<'_>) -> Result<Candidates> {
-    let (paths, total) = if let Some((module, relative)) = request.qualified() {
+    let (paths, total) = matching_paths(db, request, ui_template::LIMIT as i64)?;
+    let mut stmt =
+        db.prepare_cached("SELECT path FROM ui_template_incomplete ORDER BY path LIMIT ?1")?;
+    let incomplete = stmt
+        .query_map([ui_template::LIMIT], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Candidates {
+        total,
+        paths,
+        incomplete,
+    })
+}
+
+pub(super) fn matching_paths(
+    db: &Connection,
+    request: &Request<'_>,
+    limit: i64,
+) -> Result<(Vec<String>, usize)> {
+    if let Some((module, relative)) = request.qualified() {
         let path = ui_template::html_path(relative);
         let (app_code, vendor) = ui_template::fallback_roots(module);
         let mut stmt = db.prepare_cached(
@@ -111,15 +129,8 @@ pub(super) fn query(db: &Connection, request: &Request<'_>) -> Result<Candidates
         )?;
         candidates(
             &mut stmt,
-            params![
-                basename(&path),
-                path,
-                module,
-                app_code,
-                vendor,
-                ui_template::LIMIT
-            ],
-        )?
+            params![basename(&path), path, module, app_code, vendor, limit],
+        )
     } else {
         let path = ui_template::html_path(&request.normalized);
         let mut stmt = db.prepare_cached(
@@ -128,21 +139,8 @@ pub(super) fn query(db: &Connection, request: &Request<'_>) -> Result<Candidates
              WHERE filename = ?1 AND (path = ?2 OR substr(path, -length(?2)-1) = '/' || ?2)
              ORDER BY path LIMIT ?3",
         )?;
-        candidates(
-            &mut stmt,
-            params![basename(&path), path, ui_template::LIMIT],
-        )?
-    };
-    let mut stmt =
-        db.prepare_cached("SELECT path FROM ui_template_incomplete ORDER BY path LIMIT ?1")?;
-    let incomplete = stmt
-        .query_map([ui_template::LIMIT], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(Candidates {
-        total,
-        paths,
-        incomplete,
-    })
+        candidates(&mut stmt, params![basename(&path), path, limit])
+    }
 }
 
 fn basename(path: &str) -> &str {

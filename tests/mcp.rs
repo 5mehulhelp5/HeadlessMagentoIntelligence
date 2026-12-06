@@ -1709,7 +1709,7 @@ fn stdio_configures_nested_checkout_and_observes_saved_changes() {
     let unported = server.json(
         "magento_inspect",
         json!({
-            "mode":"query","queryType":"js_config","parametersJson":"{\"format\":\"json\"}"
+            "mode":"query","queryType":"plugins_for_method","parametersJson":"{\"format\":\"json\"}"
         }),
     );
     assert_eq!(unported["status"], "unavailable");
@@ -6730,6 +6730,648 @@ mod acl_menu {
         assert!(
             tool(&mut server, json!({"identifier":"::level_64"}))
                 .contains("Some ACL or menu declarations could not be fully indexed.")
+        );
+    }
+}
+
+mod js_config {
+    use super::*;
+    const MODULE: &str = "src/app/code/Foo/Bar2";
+    const CONFIG: &str = "src/app/code/Foo/Bar2/view/frontend/requirejs-config.js";
+    const SCRIPT: &str = "src/app/code/Foo/Bar2/view/frontend/web/js/view/checkout-step.js";
+    const TEMPLATE: &str = "src/app/code/Foo/Bar2/view/frontend/web/template/checkout-step.html";
+    const LAYOUT: &str = "src/app/code/Foo/Bar2/view/frontend/layout/checkout_index_index.xml";
+
+    fn tool(server: &mut Mcp, parameters: Value) -> String {
+        server.call("magento_inspect", json!({
+            "mode":"query","queryType":"requirejs-config","parametersJson":parameters.to_string()
+        }))
+    }
+
+    fn query(server: &mut Mcp, name: &str, options: Value) -> Value {
+        let mut parameters = json!({"name":name,"format":"json"});
+        parameters
+            .as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        serde_json::from_str(&tool(server, parameters)).unwrap()
+    }
+
+    fn start(project: &TempDir, state: &TempDir) -> Mcp {
+        let mut server = Mcp::start(project.path(), state.path());
+        server.initialize();
+        assert_eq!(server.configure()["status"], "ok");
+        server
+    }
+
+    #[test]
+    fn replays_branch_requirejs_and_cross_file_ui_contracts() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, MODULE, "Foo_Bar2");
+        let target = "Foo_Bar2/js/view/checkout-step";
+        let mixin = "Foo_Bar2/js/view/checkout-step-mixin";
+        let mixin_path = format!("{MODULE}/view/frontend/web/js/view/checkout-step-mixin.js");
+        write_file(
+            root,
+            CONFIG,
+            r#"var config = {
+    map: {'*': {checkoutStepAlias: 'Foo_Bar2/js/view/checkout-step'}},
+    paths: {checkoutStepPath: 'Foo_Bar2/js/view/checkout-step'},
+    config: {mixins: {'Foo_Bar2/js/view/checkout-step': {
+        'Foo_Bar2/js/view/checkout-step-mixin': true,
+        'Foo_Bar2/js/disabled': false
+    }}}
+};"#,
+        );
+        write_file(
+            root,
+            SCRIPT,
+            r#"define(['uiComponent'], function (Component) {
+    return Component.extend({
+        defaults: {
+            template: 'Foo_Bar2/checkout-step',
+            displayArea: 'checkout-steps'
+        }
+    });
+});"#,
+        );
+        write_file(
+            root,
+            &mixin_path,
+            "define([], function () { return function (target) { return target; }; });",
+        );
+        write_file(
+            root,
+            TEMPLATE,
+            r#"<div data-bind="scope: getRegion('checkout-steps')"></div><!-- ko foreach: getRegion(&quot;another-region&quot;) --><!-- /ko -->"#,
+        );
+        write_file(
+            root,
+            LAYOUT,
+            r#"<page xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><body><referenceBlock name="checkout.root">
+<arguments><argument name="jsLayout" xsi:type="array"><item name="components" xsi:type="array">
+<item name="checkout-step" xsi:type="array">
+<item name="component" xsi:type="string">Foo_Bar2/js/view/checkout-step</item>
+<item name="template" xsi:type="string">Foo_Bar2/checkout-step</item>
+</item></item></argument></arguments></referenceBlock></body></page>"#,
+        );
+        let mut server = start(&project, &state);
+        assert!(
+            server
+                .call("magento_inspect", json!({"mode":"help"}))
+                .contains("- `js_config`:")
+        );
+        assert!(
+            server
+                .call(
+                    "magento_inspect",
+                    json!({"mode":"detailed_schema","queryType":"js_mixins"})
+                )
+                .contains("Required: name")
+        );
+        assert!(!state.path().join("index-v1").exists());
+
+        let reply = query(
+            &mut server,
+            "checkout-step",
+            json!({"module":"Foo_Bar2","area":"FRONTEND","limit":100}),
+        );
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(reply["complete"], true);
+        let rows = reply["records"].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .all(|row| row["module"] == "Foo_Bar2" && row["area"] == "frontend")
+        );
+        let find = |kind: &str, path: &str| {
+            rows.iter()
+                .find(|row| row["kind"] == kind && row["path"] == path)
+                .unwrap()
+        };
+        let enabled = rows
+            .iter()
+            .find(|row| row["kind"] == "js_mixin" && row["enabled"] == true)
+            .unwrap();
+        assert_eq!(
+            enabled,
+            &json!({"kind":"js_mixin","key":target,"target":target,"mixin":mixin,
+            "enabled":true,"targetFiles":[SCRIPT],"mixinFiles":[mixin_path],"path":CONFIG,"line":5,
+            "module":"Foo_Bar2","area":"frontend"})
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row["mixin"] == "Foo_Bar2/js/disabled" && row["enabled"] == false)
+        );
+        assert_eq!(find("requirejs_map", CONFIG)["context"], "*");
+        assert_eq!(find("requirejs_map", CONFIG)["key"], "checkoutStepAlias");
+        assert_eq!(
+            find("requirejs_path", CONFIG)["targetFiles"],
+            json!([SCRIPT])
+        );
+        let component = find("ui_component_declaration", LAYOUT);
+        assert_eq!(component["componentName"], "checkout-step");
+        assert_eq!(component["componentJsPath"], target);
+        assert_eq!(component["line"], 4);
+        assert_eq!(component["candidates"], json!([SCRIPT]));
+        assert_eq!(
+            find("ui_template_declaration", LAYOUT)["candidates"],
+            json!([TEMPLATE])
+        );
+        assert_eq!(find("ui_template_declaration", SCRIPT)["line"], 4);
+        assert_eq!(
+            find("knockout_template", SCRIPT)["candidates"],
+            json!([TEMPLATE])
+        );
+        assert_eq!(find("display_area", SCRIPT)["value"], "checkout-steps");
+        assert_eq!(find("get_region", TEMPLATE)["line"], 1);
+        assert_eq!(
+            query(&mut server, "another-region", json!({}))["records"][0]["kind"],
+            "get_region"
+        );
+        let text = tool(&mut server, json!({"name":"checkout-step"}));
+        for expected in [
+            "mixins",
+            "[\u{2a}] checkoutStepAlias",
+            "paths",
+            "ui components and templates",
+            "knockout_template: Foo_Bar2/checkout-step",
+            "display_area: checkout-steps",
+            "get_region: checkout-steps",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn indexes_static_literals_and_skips_dynamic_expressions_and_js_trivia() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, MODULE, "Foo_Bar2");
+        write_file(
+            root,
+            CONFIG,
+            r#"const config = {
+            map: { '*': { dynamic: 'Foo_Bar2/' + suffix, staticAlias: 'Foo_Bar2/js/view/checkout-step' } },
+            paths: { invalid: getPath(), literalPath: "Foo_Bar2/js/view/checkout-step" },
+            config: {mixins: {'Foo_Bar2/js/view/checkout-step': {'dynamic-mixin': runtimeEnabled}}}
+        };"#,
+        );
+        write_file(
+            root,
+            SCRIPT,
+            r#"define([], function () {
+            if (enabled) /['"]template: 'fake-regex'/.test(input);
+            // template: 'fake-comment'
+            const str = "displayArea: 'fake-string'";
+            const tpl = `template: 'fake-template-${name}'`;
+            const quotient = count / 2;
+            getRegion('dynamic-' + suffix);
+            getRegion('literal-region');
+            return { defaults: {
+                template: 'dynamic-template-' + suffix, childTemplate: fetchName(),
+                elementTmpl: 'text!Foo_Bar2/checkout-step.html', displayArea: "literal-area"
+            }, children: { child: {component: 'Foo_Bar2/js/view/checkout-step', template: 'Foo_Bar2/checkout-step'} } };
+        });"#,
+        );
+        write_file(root, TEMPLATE, "<div/>");
+        let mut server = start(&project, &state);
+        for omitted in ["fake-", "dynamic-", "invalid"] {
+            assert_eq!(
+                query(&mut server, omitted, json!({}))["status"],
+                "no_matches",
+                "{omitted}"
+            );
+        }
+        let literal = query(&mut server, "literal", json!({}));
+        let rows = literal["records"].as_array().unwrap();
+        assert!(rows.iter().any(|row| row["kind"] == "requirejs_path"));
+        assert!(rows.iter().any(|row| row["kind"] == "display_area"));
+        assert!(rows.iter().any(|row| row["kind"] == "get_region"));
+        let component = query(&mut server, "child", json!({}));
+        assert!(
+            component["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["kind"] == "ui_component_declaration"
+                    && row["componentName"] == "child"
+                    && row["key"] == "Foo_Bar2/js/view/checkout-step")
+        );
+        assert!(
+            query(&mut server, "checkout-step", json!({}))["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["kind"] == "ui_template_declaration"
+                    && row["key"] == "Foo_Bar2/checkout-step")
+        );
+    }
+
+    #[test]
+    fn js_pages_follow_source_and_candidate_changes() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, MODULE, "Foo_Bar2");
+        let config = write_file(
+            root,
+            CONFIG,
+            r#"var config = {map: {'*': {
+            firstOld: 'Foo_Bar2/js/view/checkout-step', secondOld: 'Foo_Bar2/js/view/checkout-step'
+        }}};"#,
+        );
+        let mut server = start(&project, &state);
+        let first = query(&mut server, "old", json!({"limit":1}));
+        assert_eq!(first["total"], 2);
+        let cursor = first["nextCursor"].clone();
+        assert_eq!(
+            query(&mut server, "old", json!({"cursor":cursor}))["offset"],
+            1
+        );
+        assert_eq!(
+            query(&mut server, "old", json!({"cursor":cursor,"area":"base"}))["status"],
+            "stale_cursor"
+        );
+        for options in [
+            json!({"cursor":"abc"}),
+            json!({"limit":0}),
+            json!({"path":"../src"}),
+            json!({"effectiveArea":"frontend"}),
+        ] {
+            assert_eq!(
+                query(&mut server, "old", options)["status"],
+                "invalid_request"
+            );
+        }
+        assert_eq!(
+            query(&mut server, "", json!({}))["status"],
+            "invalid_request"
+        );
+        write_file(root, SCRIPT, "define([], function () { return {}; });");
+        await_reply(
+            || query(&mut server, "old", json!({"cursor":cursor})),
+            |reply| reply["status"] == "stale_cursor",
+        );
+        assert_eq!(
+            query(&mut server, "firstOld", json!({}))["records"][0]["targetFiles"],
+            json!([SCRIPT])
+        );
+        fs::write(&config, "var config = {map: {").unwrap();
+        let incomplete = await_reply(
+            || query(&mut server, "old", json!({})),
+            |reply| reply["status"] == "partial",
+        );
+        assert_eq!(incomplete["incompleteSources"], json!([CONFIG]));
+        assert_eq!(incomplete["total"], 0);
+        fs::write(
+            &config,
+            r#"let config = {paths: {newAlias: 'Foo_Bar2/js/view/checkout-step'}};"#,
+        )
+        .unwrap();
+        let after = await_reply(
+            || query(&mut server, "newAlias", json!({"path":CONFIG})),
+            |reply| reply["total"] == 1,
+        );
+        assert_eq!(after["status"], "ok");
+        assert_eq!(
+            query(&mut server, "firstOld", json!({}))["status"],
+            "no_matches"
+        );
+        fs::remove_file(config).unwrap();
+        await_reply(
+            || query(&mut server, "newAlias", json!({})),
+            |reply| reply["status"] == "no_matches",
+        );
+    }
+
+    #[test]
+    fn resolves_library_and_theme_candidates_and_preserves_layout_component_context() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, MODULE, "Foo_Bar2");
+        let lib = "src/lib/web/demo/helper.js";
+        let lib_html = "src/lib/web/demo/panel.html";
+        let theme = "src/app/design/frontend/Custom/Shop/Foo_Bar2/web/js/themed.js";
+        let ui = format!("{MODULE}/view/adminhtml/ui_component/example_form.xml");
+        write_file(root, lib, "define([], () => null);");
+        write_file(root, lib_html, "<div>Library template</div>");
+        write_file(root, theme, "define([], () => null);");
+        write_file(
+            root,
+            CONFIG,
+            r#"config = {paths: {
+                'libr\u0061ry': "demo/helper.js",
+                'theme-\uD83D\uDED2': "Foo_Bar2/js/themed",
+                unavailable: "https://example.com/script",
+                'different-\x6bey': 'demo/helper'
+            }};"#,
+        );
+        let config_admin = format!("{MODULE}/view/adminhtml/requirejs-config.js");
+        write_file(
+            root,
+            &config_admin,
+            r#"require.config({
+            paths: {library: 'demo/helper'}
+        });"#,
+        );
+        write_file(
+            root,
+            &ui,
+            r#"<form name="editor">
+<fieldset name="settings"><field name="panel" component="Foo_Bar2/js/themed">
+<settings><elementTmpl>demo/panel</elementTmpl><displayArea>my-panel</displayArea></settings>
+</field></fieldset></form>"#,
+        );
+        write_file(
+            root,
+            TEMPLATE,
+            r#"<div foreach="getRegion(&#x27;encoded-area&#39;)"></div>
+<script type="text/x-magento-init">{"*":{"widget":{"template":"demo/panel"}}}</script>
+<each args="element.getRegion('tag-area')" render="" />
+<div each="getRegion('attribute-area')" render=""/>"#,
+        );
+        let mut server = start(&project, &state);
+        for (alias, candidate, area) in [
+            ("library", Some(lib), "frontend"),
+            ("library", Some(lib), "adminhtml"),
+            ("theme-🛒", Some(theme), "frontend"),
+            ("different-key", Some(lib), "frontend"),
+            ("unavailable", None, "frontend"),
+        ] {
+            let reply = query(&mut server, alias, json!({"area":area,"module":"Foo_Bar2"}));
+            assert_eq!(reply["status"], "ok", "{reply}");
+            assert_eq!(reply["total"], 1, "{reply}");
+            assert_eq!(
+                reply["records"][0]["targetFiles"],
+                json!(candidate.into_iter().collect::<Vec<_>>())
+            );
+        }
+        let reply = query(&mut server, "editor.settings.panel", json!({"path":ui}));
+        assert_eq!(reply["status"], "ok", "{reply}");
+        let records = reply["records"].as_array().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["componentJsPath"], "Foo_Bar2/js/themed");
+        assert_eq!(records[0]["line"], 2);
+        assert_eq!(records[1]["candidates"], json!([lib_html]));
+        assert_eq!(records[1]["line"], 3);
+        let region = query(&mut server, "encoded-area", json!({"path":TEMPLATE}));
+        assert_eq!(region["records"][0]["line"], 1, "{region}");
+        for (region, line) in [("tag-area", 3), ("attribute-area", 4)] {
+            let reply = query(&mut server, region, json!({"path":TEMPLATE}));
+            assert_eq!(reply["status"], "ok", "{reply}");
+            assert_eq!(reply["records"][0]["kind"], "get_region", "{reply}");
+            assert_eq!(reply["records"][0]["line"], line, "{reply}");
+        }
+        let script = query(&mut server, "demo/panel", json!({"path":TEMPLATE}));
+        assert!(
+            script["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["kind"] == "ui_template_declaration"
+                    && row["line"] == 2
+                    && row["candidates"] == json!([lib_html]))
+        );
+        let rows = query(&mut server, "my-panel", json!({"area":"adminhtml"}));
+        assert_eq!(
+            rows["records"][0]["componentName"], "editor.settings.panel",
+            "{rows}"
+        );
+    }
+
+    #[test]
+    fn qualified_js_candidates_include_registered_sources_and_theme_overrides() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, MODULE, "Foo_Bar2");
+        let original = format!("{MODULE}/view/frontend/web/js/item.js");
+        let theme = "src/app/design/frontend/Custom/Shop/Foo_Bar2/web/js/item.js";
+        let inferred = "src/vendor/foo/module-bar2/view/frontend/web/js/item.js";
+        for path in [original.as_str(), theme, inferred] {
+            write_file(root, path, "define([], () => null);");
+        }
+        write_file(
+            root,
+            CONFIG,
+            "var config = {paths: {itemAlias: 'Foo_Bar2/js/item'}};",
+        );
+        let mut server = start(&project, &state);
+        let reply = query(&mut server, "itemAlias", json!({}));
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(reply["records"][0]["targetFiles"], json!([original, theme]));
+        fs::remove_file(root.join(original)).unwrap();
+        await_reply(
+            || query(&mut server, "itemAlias", json!({})),
+            |result| result["records"][0]["targetFiles"] == json!([theme, inferred]),
+        );
+    }
+
+    #[test]
+    fn unqualified_js_candidates_include_theme_roots_and_library_assets() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, MODULE, "Foo_Bar2");
+        let theme = "src/app/design/frontend/Custom/Shop/web/js/custom.js";
+        let theme_override = "src/app/design/frontend/Custom/Shop/Foo_Bar2/web/js/custom.js";
+        let library = "src/lib/web/js/custom.js";
+        for path in [theme, theme_override, library] {
+            write_file(root, path, "define([], () => null);");
+        }
+        write_file(
+            root,
+            CONFIG,
+            "var config = {paths: {customAlias: 'js/custom'}};",
+        );
+        let mut server = start(&project, &state);
+        let reply = query(&mut server, "customAlias", json!({}));
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(reply["records"][0]["targetFiles"], json!([theme, library]));
+    }
+
+    #[test]
+    fn xml_template_collections_keep_the_component_context_and_value_line() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, MODULE, "Foo_Bar2");
+        let header = format!("{MODULE}/view/frontend/web/template/header.html");
+        write_file(root, &header, "<div>Header</div>");
+        write_file(
+            root,
+            LAYOUT,
+            r#"<page xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><body><referenceBlock name="checkout.root">
+<arguments><argument name="jsLayout" xsi:type="array"><item name="components" xsi:type="array">
+<item name="widget" xsi:type="array">
+<item name="component" xsi:type="string">Foo_Bar2/js/view/checkout-step</item>
+<item name="config" xsi:type="array"><item name="templates" xsi:type="array">
+    <item name="header" xsi:type="string">
+        text!Foo_Bar2/header.html
+    </item>
+    <item name="displayArea" xsi:type="string">Foo_Bar2/secondary</item>
+    <item name="flags" xsi:type="array"><item name="enabled" xsi:type="boolean">true</item></item>
+</item></item>
+</item></item></argument></arguments></referenceBlock></body></page>"#,
+        );
+        let mut server = start(&project, &state);
+        let reply = query(&mut server, "Foo_Bar2/header", json!({"path":LAYOUT}));
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(reply["total"], 1);
+        assert_eq!(
+            reply["records"][0],
+            json!({
+                "kind":"ui_template_declaration","key":"Foo_Bar2/header","value":"Foo_Bar2/header",
+                "componentName":"widget","componentJsPath":"Foo_Bar2/js/view/checkout-step",
+                "candidates":[header],"path":LAYOUT,"line":7,"module":"Foo_Bar2","area":"frontend"
+            })
+        );
+        let secondary = query(&mut server, "Foo_Bar2/secondary", json!({"path":LAYOUT}));
+        assert_eq!(
+            secondary["records"][0]["kind"], "ui_template_declaration",
+            "{secondary}"
+        );
+        assert_eq!(
+            query(&mut server, "true", json!({"path":LAYOUT}))["status"],
+            "no_matches"
+        );
+    }
+
+    #[test]
+    fn refreshes_pre_fix_js_evidence_after_reopening_the_index() {
+        use sha2::{Digest, Sha256};
+
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, MODULE, "Foo_Bar2");
+        let javascript = "define([], () => ({children: {panel: {displayArea: 'sidebar'}}}));";
+        write_file(root, SCRIPT, javascript);
+        let mut server = start(&project, &state);
+        assert_eq!(query(&mut server, "panel", json!({}))["total"], 1);
+        drop(server);
+
+        let directory = fs::read_dir(state.path().join("index-v1"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let database = fs::read_dir(directory)
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "sqlite3"))
+            .unwrap();
+        let db = rusqlite::Connection::open(database).unwrap();
+        // An older binary cached the same source bytes without the component declaration.
+        assert_eq!(
+            db.execute(
+                "DELETE FROM js_evidence WHERE source=?1 AND kind='ui_component_declaration'",
+                [SCRIPT]
+            )
+            .unwrap(),
+            1
+        );
+        db.execute(
+            "UPDATE js_source SET fingerprint=?1 WHERE path=?2",
+            rusqlite::params![Sha256::digest(javascript).as_slice(), SCRIPT],
+        )
+        .unwrap();
+        drop(db);
+
+        let mut reopened = Mcp::start(project.path(), state.path());
+        reopened.initialize();
+        let reply = query(&mut reopened, "panel", json!({}));
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(reply["records"][0]["componentName"], "panel");
+    }
+
+    #[test]
+    fn named_js_children_are_indexed_without_explicit_component_paths() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, MODULE, "Foo_Bar2");
+        write_file(
+            root,
+            SCRIPT,
+            r#"define([], () => ({defaults: {children: {
+    sidebarChild: { displayArea: 'sidebar', children: {
+        panel: { config: { template: 'Foo_Bar2/checkout-step' } }
+    }},
+    emptyChild: {},
+    explicitChild: { component: 'Foo_Bar2/js/explicit' }
+}}}));"#,
+        );
+        let mut server = start(&project, &state);
+        let reply = query(&mut server, "sidebarChild", json!({"path":SCRIPT}));
+        assert_eq!(reply["status"], "ok", "{reply}");
+        let records = reply["records"].as_array().unwrap();
+        for (name, line) in [("sidebarChild", 2), ("sidebarChild.panel", 3)] {
+            let row = records
+                .iter()
+                .find(|row| {
+                    row["kind"] == "ui_component_declaration" && row["componentName"] == name
+                })
+                .unwrap_or_else(|| panic!("Missing {name} in {reply}"));
+            assert_eq!(row["line"], line);
+            assert_eq!(row["componentJsPath"], "Foo_Bar2/js/view/checkout-step");
+            assert_eq!(row["candidates"], json!([SCRIPT]));
+        }
+        assert_eq!(
+            query(&mut server, "emptyChild", json!({}))["status"],
+            "no_matches"
+        );
+        let explicit = query(&mut server, "explicitChild", json!({}));
+        assert_eq!(explicit["total"], 1, "{explicit}");
+        assert_eq!(
+            explicit["records"][0]["componentJsPath"],
+            "Foo_Bar2/js/explicit"
+        );
+        assert!(
+            tool(&mut server, json!({"name":"sidebarChild"})).contains("ui_component_declaration")
+        );
+    }
+
+    #[test]
+    fn limits_partial_sources_to_the_requested_scope_and_truncates_text() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, MODULE, "Foo_Bar2");
+        let paths = (0..21)
+            .map(|i| format!("test{i:02}: 'demo/helper'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        write_file(root, CONFIG, format!("var config = {{paths:{{{paths}}}}};"));
+        let bad = format!("{MODULE}/view/adminhtml/ui_component/broken.xml");
+        write_file(root, &bad, "<form><");
+        let invalid = format!("{MODULE}/view/adminhtml/web/js/binary.js");
+        fs::write(write_file(root, &invalid, ""), [0xff]).unwrap();
+        let mut server = start(&project, &state);
+        let text = tool(&mut server, json!({"name":"test"}));
+        assert!(text.contains("test19 -> demo/helper"));
+        assert!(!text.contains("test20 -> demo/helper"));
+        assert!(text.contains("More results exist"));
+        assert!(text.contains("could not be fully indexed"));
+        let incomplete = query(&mut server, "unrelated", json!({"area":"adminhtml"}));
+        assert_eq!(incomplete["incompleteSources"], json!([bad, invalid]));
+        assert_eq!(incomplete["status"], "partial");
+        assert_eq!(incomplete["complete"], false);
+        let complete = query(&mut server, "test", json!({"area":"frontend","limit":100}));
+        assert_eq!(complete["total"], 21);
+        assert_eq!(complete["status"], "ok");
+        assert_eq!(complete["complete"], true);
+        assert!(
+            tool(&mut server, json!({"name":"noMatch"})).contains("could not be fully indexed")
+        );
+        assert_eq!(
+            query(&mut server, &"a".repeat(4097), json!({}))["status"],
+            "invalid_request",
         );
     }
 }
