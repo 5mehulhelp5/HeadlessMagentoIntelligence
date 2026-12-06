@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    dependencies, di, discovery, exclusions,
+    acl_menu, dependencies, di, discovery, exclusions,
     index::{Index, ModuleMatch},
     layout, observers,
     project::{Project, Settings},
@@ -42,6 +42,7 @@ Queries:
 - `layout_entities`: Find layout handles, block names, and container names.
 - `ui_component`: Find UI component XML definitions by component file name.
 - `ui_template`: Resolve a literal UI template alias to candidate HTML files.
+- `acl_or_menu`: Find ACL resources and admin menu entries by identifier.
 
 Next: call mode `detailed_schema` with one queryType before querying."#;
 
@@ -79,6 +80,7 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
                 layout::NAME => layout::SCHEMA.into(),
                 ui_component::NAME => ui_component::SCHEMA.into(),
                 ui_template::NAME => ui_template::SCHEMA.into(),
+                acl_menu::NAME => acl_menu::SCHEMA.into(),
                 _ => unsupported(&kind).1,
             };
         }
@@ -103,7 +105,7 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
     }
     if matches!(
         kind.as_str(),
-        observers::NAME | di::NAME | layout::NAME | ui_component::NAME
+        observers::NAME | di::NAME | layout::NAME | ui_component::NAME | acl_menu::NAME
     ) {
         return inspect_source(project, &parameters, &format, &kind);
     }
@@ -230,6 +232,7 @@ fn inspect_source(project: &mut Project, parameters: &Value, format: &str, kind:
     let parameter = match kind {
         di::NAME => "className",
         layout::NAME | ui_component::NAME => "name",
+        acl_menu::NAME => "identifier",
         _ => "eventName",
     };
     let query = parameter_text(parameters, parameter).unwrap_or_default();
@@ -278,6 +281,7 @@ fn inspect_source(project: &mut Project, parameters: &Value, format: &str, kind:
         di::NAME => render_di(index, &query, &options, structured, &identity),
         layout::NAME => render_layout(index, &query, &options, structured, &identity),
         ui_component::NAME => render_ui_components(index, &query, &options, structured, &identity),
+        acl_menu::NAME => render_acl_menu(index, &query, &options, structured, &identity),
         _ => render_observers(index, &query, &options, structured, &identity),
     }
 }
@@ -383,6 +387,78 @@ fn render_observers(
         reply["incompleteSources"] = json!(incomplete);
     }
     reply.to_string()
+}
+
+fn render_acl_menu(
+    index: &Index,
+    query: &str,
+    options: &Options,
+    structured: bool,
+    identity: &(PathBuf, PathBuf),
+) -> String {
+    let kind = acl_menu::NAME;
+    let key = query.to_lowercase();
+    let result = index.acl_menu(&key);
+    let unavailable = |error: anyhow::Error| {
+        respond_error(
+            structured,
+            kind,
+            query,
+            Some(options),
+            "unavailable",
+            &error.to_string(),
+        )
+    };
+    let (mut records, incomplete) = match result {
+        Ok(result) => result,
+        Err(error) => return unavailable(error),
+    };
+    records.retain(|row| {
+        options.matches_source(
+            &row.source.path,
+            row.source.area.as_deref(),
+            row.source.module.as_deref(),
+        )
+    });
+    let incomplete: Vec<_> = incomplete
+        .iter()
+        .filter(|source| {
+            options.matches_unreadable_source(
+                &source.path,
+                source.area.as_deref(),
+                source.module.as_deref(),
+                source.area.is_none(),
+            )
+        })
+        .map(|source| source.path.as_str())
+        .collect();
+    if !structured {
+        return acl_menu::render_text(
+            query,
+            &records,
+            !incomplete.is_empty(),
+            DEFAULT_LIMIT,
+            TEXT_TRUNCATED_HINT,
+            |record| index.acl_tree(record),
+        )
+        .unwrap_or_else(unavailable);
+    }
+    DeclarationQuery {
+        kind,
+        query,
+        key: &key,
+    }
+    .render_with(
+        options,
+        identity,
+        (&records, &incomplete),
+        acl_menu::INCOMPLETE,
+        |page| {
+            page.iter()
+                .map(|record| Ok(record.json(&index.acl_tree(record)?)))
+                .collect::<anyhow::Result<Vec<_>>>()
+        },
+    )
 }
 
 fn render_di(
@@ -553,6 +629,17 @@ impl DeclarationQuery<'_> {
         incomplete: &[&str],
         message: &str,
     ) -> String {
+        self.render_with(options, identity, (records, incomplete), message, Ok)
+    }
+
+    fn render_with<'a, T: serde::Serialize, R: serde::Serialize>(
+        self,
+        options: &Options,
+        identity: &(PathBuf, PathBuf),
+        (records, incomplete): (&'a [T], &[&str]),
+        message: &str,
+        render_page: impl FnOnce(&'a [T]) -> anyhow::Result<R>,
+    ) -> String {
         let Self { kind, query, key } = self;
         let partial = !incomplete.is_empty();
         let scope = options.scope();
@@ -576,10 +663,23 @@ impl DeclarationQuery<'_> {
         } else {
             "ok"
         };
+        let rows = match render_page(&records[page.clone()]) {
+            Ok(rows) => rows,
+            Err(error) => {
+                return respond_error(
+                    true,
+                    kind,
+                    query,
+                    Some(options),
+                    "unavailable",
+                    &error.to_string(),
+                );
+            }
+        };
         let mut reply = json!({
             "schemaVersion":1,"queryType":kind,"query":query,"scope":scope,"status":status,
             "total":records.len(),"offset":page.start,"returned":page.len(),
-            "complete":next.is_none() && !partial,"nextCursor":next,"records":records[page]
+            "complete":next.is_none() && !partial,"nextCursor":next,"records":rows
         });
         if partial {
             reply["message"] = json!(message);
@@ -636,7 +736,7 @@ fn normalize_type(raw: &str) -> String {
         "observers" | "event_observers" => observers::NAME.into(),
         "layout" => layout::NAME.into(),
         "ui" | "ui_components" => ui_component::NAME.into(),
-        "acl" | "menu" => "acl_or_menu".into(),
+        "acl" | "menu" => acl_menu::NAME.into(),
         _ => kind,
     }
 }
@@ -644,16 +744,16 @@ fn normalize_type(raw: &str) -> String {
 fn unsupported(kind: &str) -> (&'static str, String) {
     match kind {
         "" => ("invalid_request", MISSING_TYPE.into()),
-        "plugins_for_method" | "acl_or_menu" | "js_config" => (
+        "plugins_for_method" | "js_config" => (
             "unavailable",
             format!(
-                "Query `{kind}` is unavailable in this host. Available queries: module, module_dependencies, di_config, observers_for_event, layout_entities, ui_component, ui_template."
+                "Query `{kind}` is unavailable in this host. Available queries: module, module_dependencies, di_config, observers_for_event, layout_entities, ui_component, ui_template, acl_or_menu."
             ),
         ),
         _ => (
             "invalid_request",
             format!(
-                "Unknown queryType `{kind}`. Supported values: module, module_dependencies, di_config, observers_for_event, layout_entities, ui_component, ui_template. Call magento_inspect with mode `help` for the compact query catalog."
+                "Unknown queryType `{kind}`. Supported values: module, module_dependencies, di_config, observers_for_event, layout_entities, ui_component, ui_template, acl_or_menu. Call magento_inspect with mode `help` for the compact query catalog."
             ),
         ),
     }
@@ -783,8 +883,28 @@ impl Options {
     }
 
     fn matches_unreadable_view_source(&self, source: &ViewSource, directory: bool) -> bool {
+        let area = source.area.as_deref();
+        self.matches_unreadable_source(
+            &source.path,
+            if directory {
+                area
+            } else {
+                Some(area.unwrap_or_default())
+            },
+            source.module.as_deref(),
+            directory,
+        )
+    }
+
+    fn matches_unreadable_source(
+        &self,
+        source_path: &str,
+        area: Option<&str>,
+        module: Option<&str>,
+        directory: bool,
+    ) -> bool {
         if !directory {
-            return self.matches_view_source(source);
+            return self.matches_source(source_path, area, module);
         }
         // An unreadable directory can conceal a narrower path or an owner we cannot determine.
         let path = self
@@ -792,12 +912,12 @@ impl Options {
             .as_deref()
             .filter(|filter| {
                 filter
-                    .strip_prefix(&source.path)
+                    .strip_prefix(source_path)
                     .is_some_and(|tail| tail.starts_with('/'))
             })
-            .unwrap_or(&source.path);
-        let module = source.module.as_deref().or(self.module.as_deref());
-        self.matches_source(path, source.area.as_deref(), module)
+            .unwrap_or(source_path);
+        let module = module.or(self.module.as_deref());
+        self.matches_source(path, area, module)
     }
 
     fn page(

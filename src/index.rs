@@ -20,6 +20,7 @@ use crate::{
     exclusions::{PROTECTED, Policy, Scope, resolve_scope},
 };
 
+mod acl_menu;
 mod dependencies;
 mod di;
 mod layout;
@@ -238,6 +239,7 @@ impl Index {
         );",
         )?;
         dependencies::create_tables(&connection)?;
+        acl_menu::create_tables(&connection)?;
         di::create_tables(&connection)?;
         layout::create_tables(&connection)?;
         ui_component::create_tables(&connection)?;
@@ -452,6 +454,17 @@ impl Index {
         )? {
             return Ok(None);
         }
+        if !acl_menu::reconcile(
+            &tx,
+            &self.project,
+            &self.magento,
+            &scope.exclusions,
+            &roots,
+            started,
+            timeout,
+        )? {
+            return Ok(None);
+        }
         let fingerprint = scope.exclusions.fingerprint(&self.policy)?;
         tx.execute(
             "INSERT INTO index_state (id, exclusion_policy) VALUES (1, ?1)
@@ -507,6 +520,20 @@ impl Index {
         request: &crate::ui_template::Request<'_>,
     ) -> Result<crate::ui_template::Candidates> {
         ui_template::query(&self.connection, request)
+    }
+
+    pub(crate) fn acl_menu(
+        &self,
+        key: &str,
+    ) -> Result<(Vec<crate::acl_menu::Record>, Vec<crate::acl_menu::Source>)> {
+        acl_menu::query(&self.connection, key)
+    }
+
+    pub(crate) fn acl_tree(
+        &self,
+        record: &crate::acl_menu::Record,
+    ) -> Result<Vec<crate::acl_menu::TreeNode>> {
+        acl_menu::tree(&self.connection, record)
     }
 
     /// Read matching declarations from the current committed snapshot.

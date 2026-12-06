@@ -1709,7 +1709,7 @@ fn stdio_configures_nested_checkout_and_observes_saved_changes() {
     let unported = server.json(
         "magento_inspect",
         json!({
-            "mode":"query","queryType":"acl_or_menu","parametersJson":"{\"format\":\"json\"}"
+            "mode":"query","queryType":"js_config","parametersJson":"{\"format\":\"json\"}"
         }),
     );
     assert_eq!(unported["status"], "unavailable");
@@ -6304,5 +6304,432 @@ mod ui_template {
         write_file(root, repaired, "<div/>");
         await_paths(&mut server, "missing", &[repaired]);
         assert!(!query(&mut server, "missing").contains("incompleteSource:"));
+    }
+}
+
+mod acl_menu {
+    use super::*;
+
+    const CATALOG: &str = "src/vendor/magento/module-catalog";
+    const ACL: &str = "src/vendor/magento/module-catalog/etc/acl.xml";
+    const MENU: &str = "src/vendor/magento/module-catalog/etc/adminhtml/menu.xml";
+    const ID: &str = "Magento_Catalog::test";
+
+    fn tool(server: &mut Mcp, parameters: Value) -> String {
+        server.call(
+            "magento_inspect",
+            json!({
+                "mode":"query","queryType":"acl","parametersJson":parameters.to_string()
+            }),
+        )
+    }
+
+    fn query(server: &mut Mcp, identifier: &str, options: Value) -> Value {
+        let mut parameters = json!({"identifier":identifier,"format":"json"});
+        parameters
+            .as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        serde_json::from_str(&tool(server, parameters)).unwrap()
+    }
+
+    fn start(project: &TempDir, state: &TempDir) -> Mcp {
+        let mut server = Mcp::start(project.path(), state.path());
+        server.initialize();
+        assert_eq!(server.configure()["status"], "ok");
+        server
+    }
+
+    #[test]
+    fn replays_shared_acl_and_menu_text_and_json() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, CATALOG, "Magento_Catalog");
+        write_file(
+            root,
+            ACL,
+            r#"<?xml version="1.0"?>
+<config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="urn:magento:framework:Acl/etc/acl.xsd">
+    <acl>
+        <resources>
+            <resource id="Magento_Catalog::test" title="Test Resource"/>
+        </resources>
+    </acl>
+</config>"#,
+        );
+        write_file(
+            root,
+            MENU,
+            r#"<?xml version="1.0"?>
+<config>
+    <menu>
+        <add id="Magento_Catalog::catalog" title="Catalog" resource="Magento_Catalog::catalog"/>
+        <add id="Magento_Catalog::inventory" title="Inventory" parent="Magento_Catalog::catalog" resource="Magento_Catalog::catalog"/>
+    </menu>
+</config>"#,
+        );
+        let mut server = start(&project, &state);
+        assert!(
+            server
+                .call("magento_inspect", json!({"mode":"help"}))
+                .contains("- `acl_or_menu`:")
+        );
+        assert!(
+            server
+                .call(
+                    "magento_inspect",
+                    json!({"mode":"detailed_schema","queryType":"menu"})
+                )
+                .contains("Required: identifier")
+        );
+        assert!(!state.path().join("index-v1").exists());
+
+        let reply = query(&mut server, "magento_catalog", json!({}));
+        assert_eq!(
+            reply,
+            json!({
+                "schemaVersion":1,"queryType":"acl_or_menu","query":"magento_catalog",
+                "scope":{"module":null,"area":null,"path":null},"status":"ok",
+                "total":3,"offset":0,"returned":3,"complete":true,"nextCursor":null,
+                "records":[
+                    {"kind":"acl_resource","key":ID,"id":ID,"path":ACL,"line":5,"module":"Magento_Catalog","area":"global",
+                        "title":"Test Resource","tree":[{"id":ID,"title":"Test Resource"}]},
+                    {"kind":"menu_entry","key":"Magento_Catalog::catalog","id":"Magento_Catalog::catalog","path":MENU,"line":4,
+                        "module":"Magento_Catalog","area":"adminhtml","title":"Catalog","resource":"Magento_Catalog::catalog","parent":"-","action":"-"},
+                    {"kind":"menu_entry","key":"Magento_Catalog::inventory","id":"Magento_Catalog::inventory","path":MENU,"line":5,
+                        "module":"Magento_Catalog","area":"adminhtml","title":"Inventory","resource":"Magento_Catalog::catalog","parent":"Magento_Catalog::catalog","action":"-"}
+                ]
+            })
+        );
+        assert_eq!(
+            tool(&mut server, json!({"identifier":ID})),
+            format!(
+                "ACL and menu matches for \"{ID}\"\n\nacl resources\n{ID} -> title=Test Resource\ntree: {ID}(Test Resource)\nfile: {ACL}"
+            )
+        );
+        let menu = server.call(
+            "magento_inspect",
+            json!({"mode":"query","queryType":"menu",
+            "parametersJson":"{\"identifier\":\"Magento_Catalog::catalog\"}"}),
+        );
+        assert_eq!(
+            menu,
+            format!(
+                "ACL and menu matches for \"Magento_Catalog::catalog\"\n\nmenu entries\nMagento_Catalog::catalog -> title=Catalog resource=Magento_Catalog::catalog parent=- action=-\nfile: {MENU}"
+            )
+        );
+        assert_eq!(
+            tool(&mut server, json!({"identifier":"missing"})),
+            "No ACL resources or menu entries matched \"missing\"."
+        );
+    }
+
+    #[test]
+    fn keeps_duplicate_resources_and_source_ancestry_in_stable_order() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        let area_acl = "src/etc/adminhtml/acl.xml";
+        let root_acl = "src/etc/acl.xml";
+        let root_menu = "src/etc/adminhtml/menu.xml";
+        write_module(root, "src", "Acme_Root");
+        write_file(
+            root,
+            root_acl,
+            r#"<config><acl><resources>
+    <!-- 🛒 -->
+    <resource id="Acme_Root::parent" title="Parent &amp; Tools">
+        <resource id="Acme_Root::item" title="Zeta"/>
+        <resource id="Acme_Root::item" title="Alpha"/>
+        <resource id="Acme_Root::item_extra"/>
+        <resource><resource id="Acme_Root::item_hidden" title="Orphan"/></resource>
+    </resource>
+</resources></acl></config>"#
+                .replace('\n', "\r\n"),
+        );
+        write_file(
+            root,
+            area_acl,
+            r#"<config><acl><resources><resource id="Acme_Root::item" title="Area"/></resources></acl></config>"#,
+        );
+        write_file(
+            root,
+            root_menu,
+            r#"<config><menu>
+    <add id="Acme_Root::item" title="Item" parent="Acme_Root::parent" resource="Acme_Root::item" action="acme/manage/index"/>
+    <remove id="Acme_Root::item_remove"/><update id="Acme_Root::item_update"/>
+</menu></config>"#,
+        );
+        write_file(
+            root,
+            "src/etc/menu.xml",
+            r#"<config><menu><add id="Acme_Root::item_wrong_scope"/></menu></config>"#,
+        );
+        let mut server = start(&project, &state);
+        let all = query(
+            &mut server,
+            "ACME_ROOT::ITEM",
+            json!({"module":"Acme_Root"}),
+        );
+        assert_eq!(all["total"], 5, "{all}");
+        let records = all["records"].as_array().unwrap();
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record["title"].as_str())
+                .collect::<Vec<_>>(),
+            [
+                Some("Alpha"),
+                Some("Zeta"),
+                Some("Area"),
+                None,
+                Some("Item")
+            ]
+        );
+        assert_eq!(records[0]["path"], root_acl);
+        assert_eq!(records[0]["line"], 5);
+        assert_eq!(
+            records[0]["tree"],
+            json!([
+                {"id":"Acme_Root::parent","title":"Parent & Tools"},
+                {"id":"Acme_Root::item","title":"Alpha"}
+            ])
+        );
+        assert_eq!(records[4]["parent"], "Acme_Root::parent");
+        assert_eq!(records[4]["action"], "acme/manage/index");
+        let filtered = query(
+            &mut server,
+            "item",
+            json!({"area":"ADMINHTML","path":"./src//etc/adminhtml"}),
+        );
+        assert_eq!(filtered["total"], 2);
+        assert_eq!(filtered["records"][0]["kind"], "acl_resource");
+        assert_eq!(filtered["records"][1]["kind"], "menu_entry");
+        let rendered = tool(&mut server, json!({"identifier":"Acme_Root::item"}));
+        assert!(rendered.contains("Acme_Root::item -> title=Alpha, Zeta, Area"));
+        assert!(
+            rendered.contains("tree: Acme_Root::parent(Parent & Tools) > Acme_Root::item(Alpha)")
+        );
+    }
+
+    #[test]
+    fn pages_track_ancestor_changes_and_remove_failed_declarations() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        let metadata = write_module(root, CATALOG, "Magento_Catalog");
+        let xml = r#"<config><acl><resources><resource id="Magento_Backend::admin" title="Admin"><resource id="Magento_Catalog::edit" title="Edit"/></resource></resources></acl></config>"#;
+        let acl = write_file(root, ACL, xml);
+        let menu = write_file(
+            root,
+            MENU,
+            r#"<config><menu><add id="Magento_Catalog::edit" title="Edit"/></menu></config>"#,
+        );
+        let mut server = start(&project, &state);
+        let first = query(
+            &mut server,
+            "magento_catalog",
+            json!({"module":"Magento_Catalog","limit":1}),
+        );
+        assert_eq!(first["total"], 2);
+        let cursor = first["nextCursor"].clone();
+        let next = query(
+            &mut server,
+            "magento_catalog",
+            json!({"module":"Magento_Catalog","cursor":cursor}),
+        );
+        assert_eq!(next["offset"], 1);
+        assert_eq!(next["complete"], true);
+        assert_eq!(next["records"][0]["path"], MENU);
+        for options in [
+            json!({"cursor":"abc"}),
+            json!({"effectiveArea":"global"}),
+            json!({"path":"../src"}),
+            json!({"limit":101}),
+        ] {
+            assert_eq!(
+                query(&mut server, "magento_catalog", options)["status"],
+                "invalid_request"
+            );
+        }
+        assert_eq!(
+            query(&mut server, "", json!({}))["status"],
+            "invalid_request"
+        );
+        let changed_scope = query(
+            &mut server,
+            "magento_catalog",
+            json!({"cursor":cursor,"area":"adminhtml"}),
+        );
+        assert_eq!(changed_scope["status"], "stale_cursor");
+
+        fs::write(&acl, xml.replace("Admin", "Management")).unwrap();
+        await_reply(
+            || {
+                query(
+                    &mut server,
+                    "magento_catalog",
+                    json!({"cursor":cursor,"module":"Magento_Catalog"}),
+                )
+            },
+            |reply| reply["status"] == "stale_cursor",
+        );
+        assert_eq!(
+            query(&mut server, "::edit", json!({}))["records"][0]["tree"][0]["title"],
+            "Management"
+        );
+
+        fs::write(&acl, "<config><acl></config>").unwrap();
+        let partial = await_reply(
+            || query(&mut server, "::edit", json!({})),
+            |reply| reply["status"] == "partial",
+        );
+        assert_eq!(partial["incompleteSources"], json!([ACL]));
+        assert_eq!(partial["total"], 1);
+        assert_eq!(partial["records"][0]["kind"], "menu_entry");
+        assert_eq!(partial["complete"], false);
+        assert_eq!(
+            query(&mut server, "::edit", json!({"area":"adminhtml"}))["status"],
+            "ok"
+        );
+        fs::write(&acl, xml.replace("::edit", "::repaired")).unwrap();
+        fs::write(
+            metadata,
+            "<config><module name=\"Magento_NewCatalog\"/></config>",
+        )
+        .unwrap();
+        let repaired = await_reply(
+            || {
+                query(
+                    &mut server,
+                    "::repaired",
+                    json!({"module":"Magento_NewCatalog"}),
+                )
+            },
+            |reply| reply["total"] == 1,
+        );
+        assert_eq!(repaired["complete"], true);
+        fs::remove_file(menu).unwrap();
+        await_reply(
+            || query(&mut server, "::edit", json!({})),
+            |reply| reply["status"] == "no_matches",
+        );
+        drop(server);
+        let mut reopened = start(&project, &state);
+        assert_eq!(
+            query(
+                &mut reopened,
+                "::repaired",
+                json!({"module":"Magento_NewCatalog"})
+            ),
+            repaired
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_sources_and_text_limits_keep_acl_and_menu_results_bounded() {
+        use std::os::unix::fs::symlink;
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let root = project.path();
+        let module = "src/deps/acme/service";
+        write_module(root, module, "Acme_Service");
+        write_module(root, CATALOG, "Magento_Catalog");
+        write_file(
+            root,
+            "src/composer.json",
+            r#"{"config":{"vendor-dir":"deps"}}"#,
+        );
+        write_file(
+            root,
+            ACL,
+            r#"<config><acl><resources><resource id="Acme_Service::cut_fallback"/></resources></acl></config>"#,
+        );
+        let mut definitions = String::new();
+        for index in 0..21 {
+            definitions.push_str(&format!(r#"<resource id="Acme_Service::cut_{index:02}"/>"#));
+        }
+        for _ in 0..11 {
+            definitions.push_str(r#"<resource id="Acme_Service::repeated"/>"#);
+        }
+        let source = format!("{module}/etc/acl.xml");
+        write_file(
+            root,
+            &source,
+            format!("<config><acl><resources>{definitions}</resources></acl></config>"),
+        );
+        let outside = write_file(
+            outside.path(),
+            "menu.xml",
+            r#"<config><menu><add id="Acme_Service::cut_outside"/></menu></config>"#,
+        );
+        fs::create_dir_all(root.join(format!("{module}/etc/adminhtml"))).unwrap();
+        symlink(
+            outside,
+            root.join(format!("{module}/etc/adminhtml/menu.xml")),
+        )
+        .unwrap();
+        let cache = write_file(
+            root,
+            "src/var/cache/ignored.xml",
+            r#"<config><acl><resources><resource id="Acme_Service::cut_cache"/></resources></acl></config>"#,
+        );
+        fs::create_dir_all(root.join(format!("{module}/etc/frontend"))).unwrap();
+        symlink(cache, root.join(format!("{module}/etc/frontend/acl.xml"))).unwrap();
+        let mut server = start(&project, &state);
+        let text = tool(&mut server, json!({"identifier":"cut_"}));
+        assert_eq!(text.matches(" -> title=-").count(), 20);
+        assert!(text.contains("More results exist."));
+        assert_eq!(
+            query(&mut server, "cut_", json!({"limit":100}))["total"],
+            21
+        );
+        let repeated = tool(&mut server, json!({"identifier":"::repeated"}));
+        assert_eq!(repeated.matches(&format!("file: {source}")).count(), 10);
+        assert!(repeated.contains("More results exist."));
+        assert_eq!(query(&mut server, "::repeated", json!({}))["total"], 11);
+    }
+
+    #[test]
+    fn reports_incomplete_coverage_at_the_acl_depth_limit() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, CATALOG, "Magento_Catalog");
+        let resources: String = (1..=65)
+            .map(|depth| format!(r#"<resource id="Magento_Catalog::level_{depth}">"#))
+            .collect();
+        write_file(
+            root,
+            ACL,
+            format!(
+                "<config><acl><resources>{resources}{}</resources></acl></config>",
+                "</resource>".repeat(65)
+            ),
+        );
+        let mut server = start(&project, &state);
+        let last = query(&mut server, "::level_64", json!({}));
+        assert_eq!(last["status"], "partial");
+        assert_eq!(last["complete"], false);
+        assert_eq!(last["incompleteSources"], json!([ACL]));
+        let tree = last["records"][0]["tree"].as_array().unwrap();
+        assert_eq!(tree.len(), 64);
+        assert_eq!(tree[0]["id"], "Magento_Catalog::level_1");
+        assert_eq!(tree[63]["id"], "Magento_Catalog::level_64");
+        assert_eq!(tree[0]["title"], Value::Null);
+        let omitted = query(&mut server, "::level_65", json!({}));
+        assert_eq!(omitted["total"], 0);
+        assert_eq!(omitted["status"], "partial");
+        assert_eq!(
+            tool(&mut server, json!({"identifier":"::level_65"})),
+            "Some ACL or menu declarations could not be fully indexed."
+        );
+        assert!(
+            tool(&mut server, json!({"identifier":"::level_64"}))
+                .contains("Some ACL or menu declarations could not be fully indexed.")
+        );
     }
 }

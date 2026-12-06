@@ -1,3 +1,4 @@
+mod acl_menu;
 mod cli_environment;
 mod dependencies;
 mod di;
