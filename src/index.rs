@@ -26,6 +26,7 @@ mod di;
 mod js_config;
 mod layout;
 mod observers;
+mod php_symbols;
 mod refresh;
 mod ui_component;
 mod ui_template;
@@ -112,6 +113,7 @@ pub struct Index {
     watch_scope: Arc<RwLock<Arc<WatchScope>>>,
     next_poll: Instant,
     policy: Policy,
+    php_current: bool,
     _writer: File,
 }
 
@@ -247,6 +249,7 @@ impl Index {
         ui_component::create_tables(&connection)?;
         ui_template::create_tables(&connection)?;
         observers::create_tables(&connection)?;
+        php_symbols::create_tables(&connection)?;
         Ok(Self {
             project,
             magento,
@@ -257,6 +260,7 @@ impl Index {
             watch_scope,
             next_poll: Instant::now(),
             policy: Policy::default(),
+            php_current: false,
             _writer: writer,
         })
     }
@@ -286,6 +290,20 @@ impl Index {
     }
 
     pub(crate) fn ensure_fresh(&mut self, timeout: Duration) -> Result<bool> {
+        self.ensure_current(timeout, false)
+    }
+
+    pub(crate) fn ensure_php_fresh(&mut self, timeout: Duration) -> Result<bool> {
+        if !self.php_current {
+            self.refresh
+                .lock()
+                .expect("refresh state lock")
+                .invalidate()?;
+        }
+        self.ensure_current(timeout, true)
+    }
+
+    fn ensure_current(&mut self, timeout: Duration, php: bool) -> Result<bool> {
         let started = Instant::now();
         // A query can arrive before a rename notification is delivered.
         // Recheck the links used by the committed scope before serving it.
@@ -309,8 +327,9 @@ impl Index {
             if !dirty {
                 return Ok(true);
             }
-            match self.reconcile(started, timeout) {
+            match self.reconcile(started, timeout, php) {
                 Ok(Some(fingerprint)) => {
+                    self.php_current = php;
                     // Publish the resolved scope only after the SQLite transaction commits.
                     self.refresh
                         .lock()
@@ -329,7 +348,12 @@ impl Index {
         }
     }
 
-    fn reconcile(&mut self, started: Instant, timeout: Duration) -> Result<Option<String>> {
+    fn reconcile(
+        &mut self,
+        started: Instant,
+        timeout: Duration,
+        php: bool,
+    ) -> Result<Option<String>> {
         if started.elapsed() >= timeout {
             return Ok(None);
         }
@@ -468,6 +492,18 @@ impl Index {
         )? {
             return Ok(None);
         }
+        if php
+            && !php_symbols::reconcile(
+                &tx,
+                &self.project,
+                &self.magento,
+                &scope.exclusions,
+                &roots,
+                expired,
+            )?
+        {
+            return Ok(None);
+        }
         let fingerprint = scope.exclusions.fingerprint(&self.policy)?;
         tx.execute(
             "INSERT INTO index_state (id, exclusion_policy) VALUES (1, ?1)
@@ -484,6 +520,25 @@ impl Index {
         request: &crate::dependencies::Request<'_>,
     ) -> Result<serde_json::Value> {
         dependencies::query(&self.connection, request)
+    }
+
+    pub(crate) fn method_plugins(
+        &self,
+        request: crate::plugins::Request<'_>,
+        declaration_coverage: impl Fn(&crate::di::Source) -> bool,
+    ) -> Result<crate::plugins::Resolution> {
+        crate::plugins::resolve(
+            request,
+            |name| php_symbols::lookup(&self.connection, name),
+            |subjects| di::plugin_declarations(&self.connection, subjects, request.area.is_some()),
+            if request.area.is_some() {
+                observers::module_order(&self.connection)?
+            } else {
+                None
+            },
+            || php_symbols::unreadable(&self.connection),
+            declaration_coverage,
+        )
     }
 
     pub(crate) fn event_observers(

@@ -13,11 +13,13 @@ mod magerun;
 mod maintenance;
 mod observers;
 mod php;
+mod plugins;
 
 mod probe;
 mod project;
 mod protocol;
 mod skills;
+mod syntax;
 mod ui_component;
 mod ui_template;
 mod view_sources;

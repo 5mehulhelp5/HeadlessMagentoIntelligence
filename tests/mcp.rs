@@ -1706,13 +1706,13 @@ fn stdio_configures_nested_checkout_and_observes_saved_changes() {
         active_root["magentoPath"],
         configured["settings"]["magentoPath"]
     );
-    let unported = server.json(
+    let missing_plugin_parameters = server.json(
         "magento_inspect",
         json!({
             "mode":"query","queryType":"plugins_for_method","parametersJson":"{\"format\":\"json\"}"
         }),
     );
-    assert_eq!(unported["status"], "unavailable");
+    assert_eq!(missing_plugin_parameters["status"], "invalid_request");
 
     let first = server.inspect(json!({"moduleName":"Case_", "format":"json","limit":1}));
     assert_eq!(first["total"], 2);
@@ -7373,5 +7373,693 @@ mod js_config {
             query(&mut server, &"a".repeat(4097), json!({}))["status"],
             "invalid_request",
         );
+    }
+}
+
+mod plugins_for_method {
+    use super::*;
+
+    const BASE: &str = "src/app/code/Acme/Base";
+    const OVERRIDE: &str = "src/app/code/Acme/Override";
+    const GLOBAL: &str = "src/app/code/Acme/Base/etc/di.xml";
+    const ADMIN: &str = "src/app/code/Acme/Override/etc/adminhtml/di.xml";
+    const PHP: &str = "src/app/code/Acme/Base/Models.php";
+    const CLASS: &str = "Acme\\Domain\\Order";
+    const PLUGIN: &str = "Acme\\Plugins\\Audit";
+
+    fn tool(server: &mut Mcp, parameters: Value) -> String {
+        server.call(
+            "magento_inspect",
+            json!({
+                "mode":"query","queryType":"plugin-method","parametersJson":parameters.to_string()
+            }),
+        )
+    }
+
+    fn query(server: &mut Mcp, class: &str, method: &str, options: Value) -> Value {
+        let mut parameters = json!({"className":class,"methodName":method,"format":"json"});
+        parameters
+            .as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        serde_json::from_str(&tool(server, parameters)).unwrap()
+    }
+
+    fn fixture(root: &Path) {
+        write_module(root, BASE, "Acme_Base");
+        write_module(root, OVERRIDE, "Acme_Override");
+        write_file(
+            root,
+            PHP,
+            r#"<?php
+namespace Acme\Api { interface ParentContract {} interface Contract extends ParentContract {} }
+namespace Acme\Domain {
+    use Acme\Api\{Contract as OrderContract};
+    class BaseOrder {}
+    class Order extends BaseOrder implements OrderContract {
+        public function save() {}
+    }
+}
+namespace Acme\Plugins {
+    trait AuditHooks { public function beforeSave() {} }
+    class ParentAudit { public function aroundSave() {} }
+    class Audit extends ParentAudit {
+        use AuditHooks;
+        function afterSave() {}
+        protected function beforeDelete() {}
+        public function afterSaveAll() {}
+    }
+    class Other { public function beforeSave() {} }
+    class NoHook { public function beforeDelete() {} }
+}"#,
+        );
+        write_file(
+            root,
+            GLOBAL,
+            r#"<config>
+<type name="Acme\Api\ParentContract"><plugin name="parent_api" type="Acme\Plugins\Other" sortOrder="10"/></type>
+<type name="Acme\Domain\BaseOrder"><plugin name="base" type="Acme\Plugins\Other" sortOrder="15"/></type>
+<type name="Acme\Domain\Order"><plugin name="audit" type="Acme\Plugins\Audit" sortOrder="20"/>
+<plugin name="secondary" type="Acme\Plugins\Other" sortOrder="30"/>
+<plugin name="missing" type="Acme\Plugins\Missing" sortOrder="50"/>
+<plugin name="unrelated" type="Acme\Plugins\NoHook"/></type>
+</config>"#,
+        );
+        write_file(
+            root,
+            ADMIN,
+            r#"<config><type name="Acme\Domain\Order">
+<plugin name="audit" disabled="true"/>
+<plugin name="secondary" type="Acme\Plugins\NoHook" sortOrder="-10"/>
+<plugin name="missing" disabled="true"/>
+</type></config>"#,
+        );
+        write_file(
+            root,
+            "src/app/etc/config.php",
+            "<?php return ['modules' => ['Acme_Base' => 1, 'Acme_Override' => 1]];",
+        );
+    }
+
+    fn start(project: &TempDir, state: &TempDir) -> Mcp {
+        let mut server = Mcp::start(project.path(), state.path());
+        server.initialize();
+        assert_eq!(server.configure()["status"], "ok");
+        server
+    }
+
+    #[test]
+    fn resolves_declarations_with_php_imports_inheritance_traits_and_locations() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        fixture(project.path());
+        let mut server = start(&project, &state);
+        assert!(
+            server
+                .call("magento_inspect", json!({"mode":"help"}))
+                .contains("- `plugins_for_method`:")
+        );
+        assert!(
+            server
+                .call(
+                    "magento_inspect",
+                    json!({"mode":"detailed_schema","queryType":"plugins"})
+                )
+                .contains("methodName")
+        );
+        assert!(!state.path().join("index-v1").exists());
+
+        let reply = query(
+            &mut server,
+            "\\Acme\\Domain\\Order",
+            "save",
+            json!({"path":GLOBAL,"area":"GLOBAL"}),
+        );
+        assert_eq!(reply["mode"], "declarations", "{reply}");
+        assert_eq!(reply["status"], "partial", "{reply}");
+        let records = reply["records"].as_array().unwrap();
+        assert_eq!(records.len(), 5);
+        assert!(records.iter().any(|row| row["name"] == "parent_api"));
+        assert!(records.iter().any(|row| row["name"] == "base"));
+        let audit = records.iter().find(|row| row["name"] == "audit").unwrap();
+        assert_eq!(audit["path"], GLOBAL);
+        assert_eq!(audit["line"], 4);
+        assert_eq!(audit["module"], "Acme_Base");
+        assert_eq!(audit["area"], "global");
+        assert_eq!(audit["status"], "declaration");
+        assert_eq!(audit["instance"], PLUGIN);
+        assert_eq!(
+            audit["pluginMethods"],
+            json!(["afterSave", "aroundSave", "beforeSave"])
+        );
+        assert_eq!(
+            audit["pluginMethodLocations"],
+            json!([
+                {"method":"afterSave","pluginKind":"after","methodPath":PHP,"methodLine":15},
+                {"method":"aroundSave","pluginKind":"around","methodPath":PHP,"methodLine":12},
+                {"method":"beforeSave","pluginKind":"before","methodPath":PHP,"methodLine":11}
+            ])
+        );
+        let text = tool(
+            &mut server,
+            json!({"className":CLASS,"methodName":"save","area":"global"}),
+        );
+        for expected in [
+            "Declaration-only results.",
+            "before plugin",
+            "pluginMethod: beforeSave()",
+            PHP,
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        let direct_interface = query(
+            &mut server,
+            "Acme\\Api\\Contract",
+            "save",
+            json!({"effectiveArea":"frontend"}),
+        );
+        assert_eq!(
+            direct_interface["status"], "no_matches",
+            "{direct_interface}"
+        );
+    }
+
+    #[test]
+    fn resolves_effective_overrides_before_filters_and_tracks_saved_edits() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        fixture(project.path());
+        let mut server = start(&project, &state);
+        let scope = || json!({"effectiveArea":"adminhtml","module":"Acme_Base","area":"global"});
+        let page = query(
+            &mut server,
+            CLASS,
+            "save",
+            json!({
+                "effectiveArea":"adminhtml","module":"Acme_Base","area":"global","limit":1
+            }),
+        );
+        assert_eq!(page["mode"], "effective", "{page}");
+        assert_eq!(page["records"][0]["name"], "parent_api", "{page}");
+        assert_eq!(page["records"][0]["status"], "applies");
+        let cursor = page["nextCursor"].clone();
+        assert!(cursor.is_string());
+        let reply = query(&mut server, CLASS, "save", scope());
+        let rows = reply["records"].as_array().unwrap();
+        let decision = |name| rows.iter().find(|row| row["name"] == name).unwrap();
+        assert_eq!(decision("audit")["status"], "disabled");
+        assert_eq!(decision("audit")["decidedBy"], ADMIN);
+        assert_eq!(decision("secondary")["status"], "overridden");
+        assert_eq!(decision("secondary")["decidedBy"], ADMIN);
+        let admin = query(
+            &mut server,
+            CLASS,
+            "save",
+            json!({"effectiveArea":"adminhtml","area":"adminhtml"}),
+        );
+        assert_eq!(admin["status"], "ok", "{admin}");
+        let secondary = admin["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "secondary")
+            .unwrap();
+        assert_eq!(secondary["status"], "no_interceptor");
+        assert_eq!(secondary["pluginMethods"], json!([]));
+        assert!(
+            admin["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["name"] == "audit"
+                    && row["instance"] == PLUGIN
+                    && row["instanceFile"] == GLOBAL)
+        );
+
+        let mut other_method = scope();
+        other_method["cursor"] = cursor.clone();
+        assert_eq!(
+            query(&mut server, CLASS, "delete", other_method)["status"],
+            "stale_cursor"
+        );
+        let original = fs::read_to_string(project.path().join(PHP)).unwrap();
+        write_file(
+            project.path(),
+            PHP,
+            original.replace("function aroundSave()", "function aroundDelete()"),
+        );
+        let mut next = scope();
+        next["cursor"] = cursor;
+        let reply = await_reply(
+            || query(&mut server, CLASS, "save", next.clone()),
+            |r| r["status"] == "stale_cursor",
+        );
+        assert_eq!(reply["status"], "stale_cursor");
+
+        write_file(
+            project.path(),
+            "src/app/etc/config.php",
+            "<?php return getConfig();",
+        );
+        let candidates = await_reply(
+            || query(&mut server, CLASS, "save", scope()),
+            |r| r["mode"] == "candidates",
+        );
+        assert_eq!(candidates["status"], "partial");
+        assert_eq!(candidates["complete"], false);
+        assert!(
+            candidates["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["status"] == "candidate")
+        );
+    }
+
+    #[test]
+    fn primary_scope_and_module_order_preserve_partial_plugin_overrides() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        fixture(root);
+        let primary = "src/app/etc/di.xml";
+        let override_global = "src/app/code/Acme/Override/etc/di.xml";
+        write_file(
+            root,
+            primary,
+            r#"<config><type name="Acme\Domain\Order">
+<plugin name="chain" type="Acme\Plugins\Audit" sortOrder="90"/>
+<plugin name="primaryOnly" type="Acme\Plugins\Other" sortOrder="-10"/>
+</type></config>"#,
+        );
+        write_file(
+            root,
+            GLOBAL,
+            r#"<config><type name="Acme\Domain\Order">
+<plugin name="chain" disabled="true" sortOrder="80"/>
+<plugin name="ordered" type="Acme\Plugins\Audit" sortOrder="20"/>
+</type></config>"#,
+        );
+        write_file(
+            root,
+            override_global,
+            r#"<config><type name="Acme\Domain\Order">
+<plugin name="ordered" type="Acme\Plugins\Other" sortOrder="40"/>
+</type></config>"#,
+        );
+        write_file(
+            root,
+            ADMIN,
+            r#"<config><type name="Acme\Domain\Order">
+<plugin name="chain" disabled="false"/>
+</type></config>"#,
+        );
+        let misplaced = "src/app/code/Acme/Base/etc/global/di.xml";
+        write_file(
+            root,
+            misplaced,
+            r#"<config><type name="Acme\Domain\Order">
+<plugin name="primaryOnly" disabled="true"/>
+</type></config>"#,
+        );
+        let order = "src/app/etc/config.php";
+        write_file(
+            root,
+            order,
+            "<?php return ['modules' => ['Acme_Override' => true, 'Acme_Base' => true]];",
+        );
+        let mut server = start(&project, &state);
+        let effective = query(
+            &mut server,
+            CLASS,
+            "save",
+            json!({"effectiveArea":"adminhtml"}),
+        );
+        assert_eq!(effective["status"], "ok", "{effective}");
+        let records = effective["records"].as_array().unwrap();
+        let applies: Vec<_> = records
+            .iter()
+            .filter(|row| row["status"] == "applies")
+            .collect();
+        assert_eq!(
+            applies
+                .iter()
+                .map(|row| row["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["primaryOnly", "chain", "ordered"]
+        );
+        assert!(
+            records
+                .iter()
+                .any(|row| row["path"] == misplaced && row["status"] == "not_loaded")
+        );
+        assert_eq!(applies[0]["area"], "primary");
+        assert_eq!(applies[0]["module"], Value::Null);
+        assert_eq!(applies[1]["declaredDisabled"], false);
+        assert_eq!(applies[1]["instanceFile"], primary);
+        assert_eq!(applies[1]["sortOrder"], 0);
+        assert_eq!(applies[2]["instance"], PLUGIN);
+        assert_eq!(applies[2]["sortOrder"], 20);
+        assert!(records.iter().any(|row| row["name"] == "ordered"
+            && row["path"] == override_global
+            && row["status"] == "overridden"
+            && row["decidedBy"] == GLOBAL));
+        let text = tool(
+            &mut server,
+            json!({"className":CLASS,"methodName":"save","effectiveArea":"adminhtml","area":"primary"}),
+        );
+        assert!(
+            text.contains("area=primary") && text.contains("status=applies"),
+            "{text}"
+        );
+        assert!(text.contains(&format!("decidedBy={ADMIN}")), "{text}");
+        assert!(!text.contains("area=adminhtml file="), "{text}");
+
+        write_file(
+            root,
+            order,
+            "<?php return ['modules' => ['Acme_Override' => false, 'Acme_Base' => 1]];",
+        );
+        let disabled = await_reply(
+            || {
+                query(
+                    &mut server,
+                    CLASS,
+                    "save",
+                    json!({"effectiveArea":"adminhtml"}),
+                )
+            },
+            |result| {
+                result["records"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|row| row["status"] == "disabled_module"))
+            },
+        );
+        assert!(
+            disabled["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["name"] == "chain"
+                    && row["status"] == "disabled"
+                    && row["decidedBy"] == GLOBAL)
+        );
+        write_file(root, ADMIN, "<config><broken>");
+        let disabled = await_reply(
+            || {
+                query(
+                    &mut server,
+                    CLASS,
+                    "save",
+                    json!({"effectiveArea":"adminhtml"}),
+                )
+            },
+            |result| {
+                result["records"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().all(|row| row["path"] != ADMIN))
+            },
+        );
+        assert_eq!(disabled["complete"], true, "{disabled}");
+
+        write_file(
+            root,
+            order,
+            "<?php return ['modules' => ['Acme_Base' => 1, 'Acme_Override' => 1]];",
+        );
+        let broken = await_reply(
+            || {
+                query(
+                    &mut server,
+                    CLASS,
+                    "save",
+                    json!({"effectiveArea":"adminhtml"}),
+                )
+            },
+            |result| result["status"] == "partial",
+        );
+        assert_eq!(broken["incompleteSources"], json!([ADMIN]));
+    }
+
+    #[test]
+    fn locates_vendor_symbols_and_reports_uncertain_trait_hook_resolution() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, BASE, "Acme_Base");
+        write_file(
+            root,
+            "src/composer.json",
+            r#"{"config":{"vendor-dir":"deps"}}"#,
+        );
+        let service = "src/deps/acme/domain/src/Service.php";
+        let audit = "src/deps/acme/domain/src/Audit.php";
+        write_file(
+            root,
+            service,
+            r#"<?php
+namespace Vendor\Domain;
+class ParentService {}
+class Service extends namespace\ParentService {}
+"#,
+        );
+        write_file(
+            root,
+            audit,
+            r#"<?php
+namespace Vendor\Plugins;
+trait Hook { public function beforeSave() {} }
+class Audit { use Hook { beforeSave as protected; } }
+class Internal { protected function beforeSave() {} }
+"#,
+        );
+        write_file(
+            root,
+            GLOBAL,
+            r#"<config><type name="Vendor\Domain\Service">
+<plugin name="adapted" type="Vendor\Plugins\Audit"/>
+<plugin name="internal" type="Vendor\Plugins\Internal"/>
+</type></config>"#,
+        );
+        write_file(
+            root,
+            "src/app/etc/config.php",
+            "<?php return ['modules' => ['Acme_Base' => 1]];",
+        );
+        let mut server = start(&project, &state);
+        let reply = query(
+            &mut server,
+            "vendor\\domain\\service",
+            "save",
+            json!({"effectiveArea":"frontend"}),
+        );
+        assert_eq!(reply["status"], "partial", "{reply}");
+        assert_eq!(reply["incompleteSources"], json!([audit]));
+        assert_eq!(reply["total"], 1);
+        assert_eq!(reply["records"][0]["status"], "unresolved_class");
+        assert_eq!(reply["records"][0]["pluginMethods"], json!([]));
+        write_file(
+            root,
+            audit,
+            r#"<?php
+namespace Vendor\Plugins;
+trait Hook { public function beforeSave() {} }
+class Audit { use Hook; }
+class Internal { protected function beforeSave() {} }
+"#,
+        );
+        let ready = await_reply(
+            || {
+                query(
+                    &mut server,
+                    "Vendor\\Domain\\Service",
+                    "save",
+                    json!({"effectiveArea":"frontend"}),
+                )
+            },
+            |result| result["status"] == "ok",
+        );
+        assert_eq!(ready["records"][0]["status"], "applies");
+        assert_eq!(
+            ready["records"][0]["pluginMethodLocations"][0]["methodPath"],
+            audit
+        );
+        assert_eq!(
+            query(&mut server, "Vendor\\Domain\\Service", "delete", json!({}))["status"],
+            "no_matches"
+        );
+    }
+
+    #[test]
+    fn pages_the_legacy_fixture_from_a_module_at_the_magento_root() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, "src", "Inspect_Paged");
+        write_file(
+            root,
+            "src/Models.php",
+            "<?php class PagedTarget {} class PagedPlugin { function beforeSave() {} }",
+        );
+        let names: Vec<_> = (1..=207).map(|i| format!("record_{i}")).collect();
+        let rows: String = names
+            .iter()
+            .map(|name| format!(r#"<plugin name="{name}" type="PagedPlugin"/>"#))
+            .collect::<Vec<_>>()
+            .join("\n");
+        write_file(
+            root,
+            "src/etc/di.xml",
+            format!(r#"<config><type name="PagedTarget">{rows}</type></config>"#),
+        );
+        write_file(
+            root,
+            "src/app/etc/config.php",
+            "<?php return ['modules' => ['Inspect_Paged' => 1]];",
+        );
+        let mut server = start(&project, &state);
+        let mut options = json!({"effectiveArea":"frontend","limit":100});
+        for (page, chunk) in names.chunks(100).enumerate() {
+            let reply = query(&mut server, "PagedTarget", "save", options.clone());
+            assert_eq!(reply["status"], "ok", "{reply}");
+            assert_eq!(reply["mode"], "effective");
+            assert_eq!(reply["total"], names.len());
+            assert_eq!(reply["offset"], page * 100);
+            let records = reply["records"].as_array().unwrap();
+            assert_eq!(
+                records
+                    .iter()
+                    .map(|row| row["name"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                chunk
+            );
+            let done = (page + 1) * 100 >= names.len();
+            assert_eq!(reply["complete"], done);
+            assert_eq!(reply["nextCursor"].is_null(), done);
+            options["cursor"] = reply["nextCursor"].clone();
+        }
+        let text = tool(
+            &mut server,
+            json!({"className":"PagedTarget","methodName":"save","effectiveArea":"frontend"}),
+        );
+        assert_eq!(text.matches("status=applies").count(), 200);
+        assert!(text.contains("Showing 200 of 207 records."));
+    }
+
+    #[test]
+    fn ambiguous_symbols_and_incomplete_inheritance_keep_effective_results_provisional() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, BASE, "Acme_Base");
+        let duplicated = "src/app/code/Acme/Base/AAAlternate.php";
+        write_file(
+            root,
+            PHP,
+            r#"<?php
+namespace Acme\Domain;
+class Standard {}
+class Order extends Standard {}
+class Hook { function beforeSave() {} }
+"#,
+        );
+        write_file(
+            root,
+            duplicated,
+            r#"<?php
+namespace Acme\Domain;
+if (false) { class Order extends UnknownParent {} }
+"#,
+        );
+        write_file(
+            root,
+            GLOBAL,
+            r#"<config><type name="Acme\Domain\Order">
+<plugin name="hook" type="Acme\Domain\Hook"/>
+</type></config>"#,
+        );
+        write_file(
+            root,
+            "src/app/etc/config.php",
+            "<?php return ['modules' => ['Acme_Base' => 1]];",
+        );
+        let mut server = start(&project, &state);
+        let reply = query(
+            &mut server,
+            CLASS,
+            "save",
+            json!({"effectiveArea":"global"}),
+        );
+        assert_eq!(reply["mode"], "candidates", "{reply}");
+        assert_eq!(reply["complete"], false);
+        assert_eq!(reply["incompleteSources"], json!([duplicated]));
+        assert_eq!(reply["records"][0]["status"], "candidate");
+
+        fs::remove_file(root.join(duplicated)).unwrap();
+        let ready = await_reply(
+            || {
+                query(
+                    &mut server,
+                    CLASS,
+                    "save",
+                    json!({"effectiveArea":"global"}),
+                )
+            },
+            |result| result["mode"] == "effective",
+        );
+        assert_eq!(ready["status"], "ok", "{ready}");
+        assert_eq!(ready["records"][0]["status"], "applies");
+    }
+
+    #[test]
+    fn reports_unresolved_symbols_without_executing_project_php() {
+        let project = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let root = project.path();
+        write_module(root, BASE, "Acme_Base");
+        write_file(
+            root,
+            PHP,
+            r#"<?php
+namespace Acme\Domain;
+class Order extends MissingBase { public function save() {} }
+throw new \Exception('Static inspection must never execute this file.');
+"#,
+        );
+        write_file(
+            root,
+            GLOBAL,
+            r#"<config><type name="Acme\Domain\Order"><plugin name="missing" type="Acme\Plugins\Audit"/></type></config>"#,
+        );
+        let bad = "src/app/code/Acme/Base/Broken.php";
+        write_file(root, bad, "<?php namespace Unrelated; class Broken {");
+        let mut server = start(&project, &state);
+        assert_eq!(
+            query(&mut server, CLASS, "", json!({}))["status"],
+            "invalid_request"
+        );
+        assert_eq!(
+            query(&mut server, CLASS, "save()", json!({}))["status"],
+            "invalid_request"
+        );
+        let missing = query(&mut server, "Acme\\Domain\\Unknown", "save", json!({}));
+        assert_eq!(missing["mode"], "unresolved_target");
+        assert_eq!(missing["complete"], false);
+        let reply = query(
+            &mut server,
+            CLASS,
+            "save",
+            json!({"effectiveArea":"global"}),
+        );
+        assert_eq!(reply["status"], "partial", "{reply}");
+        assert_eq!(reply["complete"], false);
+        assert!(
+            reply["incompleteSources"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(PHP)),
+            "{reply}"
+        );
+        assert_eq!(reply["records"][0]["pluginMethods"], Value::Null);
     }
 }

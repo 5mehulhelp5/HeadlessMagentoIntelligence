@@ -1,3 +1,5 @@
+pub(crate) mod symbols;
+
 // Tokenizes the literal PHP forms used by Magento deployment metadata.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Token<'a> {

@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     acl_menu, dependencies, di, discovery, exclusions,
     index::{Index, ModuleMatch},
-    js_config, layout, observers,
+    js_config, layout, observers, plugins,
     project::{Project, Settings},
     ui_component, ui_template,
     view_sources::Source as ViewSource,
@@ -37,6 +37,7 @@ Use this as a three-step lookup flow to keep context small:
 Queries:
 - `module`: Find modules by exact or partial Magento module name.
 - `module_dependencies`: Inspect declared sequence ordering and Composer package requirements in either direction.
+- `plugins_for_method`: Find declared plugin hooks or resolve them for an effective area.
 - `di_config`: Find di.xml declarations related to a PHP FQN or virtual type.
 - `observers_for_event`: Find observer declarations by full or partial Magento event name and resolve area overrides.
 - `layout_entities`: Find layout handles, block names, and container names.
@@ -77,6 +78,7 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
                 QUERY_TYPE => SCHEMA.into(),
                 dependencies::NAME => dependencies::SCHEMA.into(),
                 di::NAME => di::SCHEMA.into(),
+                plugins::NAME => plugins::SCHEMA.into(),
                 observers::NAME => observers::SCHEMA.into(),
                 layout::NAME => layout::SCHEMA.into(),
                 ui_component::NAME => ui_component::SCHEMA.into(),
@@ -109,6 +111,7 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
         kind.as_str(),
         observers::NAME
             | di::NAME
+            | plugins::NAME
             | layout::NAME
             | ui_component::NAME
             | js_config::NAME
@@ -152,7 +155,7 @@ pub(crate) fn inspect(project: &mut Project, args: &Value) -> String {
     }
 
     let identity = (project.path.clone(), root.clone());
-    let index = match ready_index(project, &settings, &root) {
+    let index = match ready_index(project, &settings, &root, false) {
         Ok(index) => index,
         Err((status, message)) => {
             return respond_error(structured, &kind, &name, Some(&options), status, &message);
@@ -190,7 +193,7 @@ fn inspect_dependencies(project: &mut Project, parameters: &Value) -> String {
         Ok(request) => request,
         Err(message) => return dependencies::error("invalid_request", message),
     };
-    let index = match ready_index(project, &settings, &root) {
+    let index = match ready_index(project, &settings, &root, false) {
         Ok(index) => index,
         Err((status, message)) => return dependencies::error(status, &message),
     };
@@ -224,7 +227,7 @@ fn inspect_ui_template(project: &mut Project, parameters: &Value, structured: bo
         Ok(configured) => configured,
         Err(message) => return message,
     };
-    let index = match ready_index(project, &settings, &root) {
+    let index = match ready_index(project, &settings, &root, false) {
         Ok(index) => index,
         Err((_, message)) => return message,
     };
@@ -237,7 +240,7 @@ fn inspect_ui_template(project: &mut Project, parameters: &Value, structured: bo
 fn inspect_source(project: &mut Project, parameters: &Value, format: &str, kind: &str) -> String {
     let structured = format == "json";
     let parameter = match kind {
-        di::NAME => "className",
+        di::NAME | plugins::NAME => "className",
         layout::NAME | ui_component::NAME | js_config::NAME => "name",
         acl_menu::NAME => "identifier",
         _ => "eventName",
@@ -274,6 +277,33 @@ fn inspect_source(project: &mut Project, parameters: &Value, format: &str, kind:
             "name must be at most 4096 bytes and contain no NUL characters.",
         );
     }
+    let method = if kind == plugins::NAME {
+        let target = di::normalize_name(&query);
+        if target.len() > 4096 || !target.split('\\').all(plugins::valid_identifier) {
+            return respond_error(
+                structured,
+                kind,
+                &query,
+                Some(&options),
+                "invalid_request",
+                "className must be a PHP class or interface name.",
+            );
+        }
+        let method = parameters["methodName"].as_str().unwrap_or_default().trim();
+        if method.len() > 1024 || !plugins::valid_identifier(method) {
+            return respond_error(
+                structured,
+                kind,
+                &query,
+                Some(&options),
+                "invalid_request",
+                "Provide methodName as a bare PHP method name such as save.",
+            );
+        }
+        Some(method)
+    } else {
+        None
+    };
     let (settings, root) = match configured_project(project) {
         Ok(configured) => configured,
         Err(message) => {
@@ -288,13 +318,21 @@ fn inspect_source(project: &mut Project, parameters: &Value, format: &str, kind:
         }
     };
     let identity = (project.path.clone(), root.clone());
-    let index = match ready_index(project, &settings, &root) {
+    let index = match ready_index(project, &settings, &root, kind == plugins::NAME) {
         Ok(index) => index,
         Err((status, message)) => {
             return respond_error(structured, kind, &query, Some(&options), status, &message);
         }
     };
     match kind {
+        plugins::NAME => render_plugins(
+            index,
+            di::normalize_name(&query),
+            method.expect("validated plugin method"),
+            &options,
+            structured,
+            &identity,
+        ),
         di::NAME => render_di(index, &query, &options, structured, &identity),
         layout::NAME => render_layout(index, &query, &options, structured, &identity),
         ui_component::NAME => render_ui_components(index, &query, &options, structured, &identity),
@@ -302,6 +340,124 @@ fn inspect_source(project: &mut Project, parameters: &Value, format: &str, kind:
         acl_menu::NAME => render_acl_menu(index, &query, &options, structured, &identity),
         _ => render_observers(index, &query, &options, structured, &identity),
     }
+}
+
+fn render_plugins(
+    index: &Index,
+    target: &str,
+    method: &str,
+    options: &Options,
+    structured: bool,
+    identity: &(PathBuf, PathBuf),
+) -> String {
+    let kind = plugins::NAME;
+    let effective = options.effective_area.as_deref();
+    let request = plugins::Request {
+        target,
+        method,
+        area: effective,
+    };
+    let mut resolution = match index.method_plugins(request, |source| {
+        options.matches_source(
+            &source.path,
+            source.area.as_deref(),
+            source.module.as_deref(),
+        )
+    }) {
+        Ok(resolution) => resolution,
+        Err(error) => {
+            return respond_error(
+                structured,
+                kind,
+                target,
+                Some(options),
+                "unavailable",
+                &error.to_string(),
+            );
+        }
+    };
+    resolution.records.retain(|record| {
+        options.matches_source(
+            record["path"].as_str().expect("plugin source path"),
+            record["area"].as_str(),
+            record["module"].as_str(),
+        )
+    });
+    for source in resolution.di_incomplete {
+        if effective.is_some()
+            || options.matches_unreadable_source(
+                &source.path,
+                source.area.as_deref(),
+                source.module.as_deref(),
+                source.area.is_none(),
+            )
+        {
+            resolution.incomplete.insert(source.path);
+        }
+    }
+    if resolution.order_unknown {
+        let config = identity.1.join(discovery::MODULE_ORDER_PATH);
+        if let Ok(path) = discovery::relative(&identity.0, &config) {
+            resolution.incomplete.insert(path);
+        }
+    }
+    let partial = !resolution.incomplete.is_empty() || resolution.mode == "candidates";
+    if partial && !matches!(resolution.mode, "unresolved_target" | "candidates") {
+        resolution.message.push(' ');
+        resolution.message.push_str(plugins::INCOMPLETE);
+    }
+    if !structured {
+        return plugins::render_text(
+            target,
+            method,
+            &resolution.records,
+            resolution.mode,
+            &resolution.message,
+            DEFAULT_LIMIT,
+            TEXT_TRUNCATED_HINT,
+        );
+    }
+
+    let scope = options.scope();
+    let fingerprint = format!(
+        "{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&(
+                identity,
+                kind,
+                target,
+                method,
+                &scope,
+                resolution.mode,
+                &resolution.records,
+                &resolution.incomplete,
+            ))
+            .expect("plugin results are serializable")
+        )
+    );
+    let (page, next) = match options.page(resolution.records.len(), &fingerprint) {
+        Ok(page) => page,
+        Err((status, message)) => {
+            return respond_error(true, kind, target, Some(options), status, message);
+        }
+    };
+    let status = if partial {
+        "partial"
+    } else if resolution.records.is_empty() {
+        "no_matches"
+    } else {
+        "ok"
+    };
+    let mut reply = json!({
+        "schemaVersion":1,"queryType":kind,"query":target,"scope":scope,"mode":resolution.mode,
+        "message":resolution.message,"status":status,"total":resolution.records.len(),"offset":page.start,
+        "returned":page.len(),"complete":next.is_none() && !partial && resolution.mode != "unresolved_target",
+        "nextCursor":next,"records":resolution.records[page],
+    });
+    if partial {
+        reply["incompleteSources"] = json!(resolution.incomplete);
+    }
+    reply.to_string()
 }
 
 fn render_observers(
@@ -797,6 +953,7 @@ fn ready_index<'a>(
     project: &'a mut Project,
     settings: &Settings,
     root: &Path,
+    php: bool,
 ) -> Result<&'a mut Index, (&'static str, String)> {
     let index = project
         .index(root, exclusions::policy(settings))
@@ -809,7 +966,12 @@ fn ready_index<'a>(
             };
             (status, message)
         })?;
-    match index.ensure_fresh(Duration::from_secs(5)) {
+    let fresh = if php {
+        index.ensure_php_fresh(Duration::from_secs(20))
+    } else {
+        index.ensure_fresh(Duration::from_secs(5))
+    };
+    match fresh {
         Ok(true) => Ok(index),
         Ok(false) => Err(("indexing", INDEXING.into())),
         Err(error) => Err(("unavailable", error.to_string())),
@@ -824,7 +986,7 @@ fn normalize_type(raw: &str) -> String {
         "js" | "requirejs" | "requirejs_config" | "js_mixins" | "js_mixin" => {
             js_config::NAME.into()
         }
-        "plugins" | "plugin_method" => "plugins_for_method".into(),
+        "plugins" | "plugin_method" => plugins::NAME.into(),
         "observers" | "event_observers" => observers::NAME.into(),
         "layout" => layout::NAME.into(),
         "ui" | "ui_components" => ui_component::NAME.into(),
@@ -836,16 +998,10 @@ fn normalize_type(raw: &str) -> String {
 fn unsupported(kind: &str) -> (&'static str, String) {
     match kind {
         "" => ("invalid_request", MISSING_TYPE.into()),
-        "plugins_for_method" => (
-            "unavailable",
-            format!(
-                "Query `{kind}` is unavailable in this host. Available queries: module, module_dependencies, di_config, observers_for_event, layout_entities, ui_component, ui_template, acl_or_menu, js_config."
-            ),
-        ),
         _ => (
             "invalid_request",
             format!(
-                "Unknown queryType `{kind}`. Supported values: module, module_dependencies, di_config, observers_for_event, layout_entities, ui_component, ui_template, acl_or_menu, js_config. Call magento_inspect with mode `help` for the compact query catalog."
+                "Unknown queryType `{kind}`. Supported values: module, module_dependencies, di_config, plugins_for_method, observers_for_event, layout_entities, ui_component, ui_template, acl_or_menu, js_config. Call magento_inspect with mode `help` for the compact query catalog."
             ),
         ),
     }
@@ -886,7 +1042,7 @@ type CursorError = (&'static str, &'static str);
 
 impl Options {
     fn parse(parameters: &Value, format: &str, kind: &str) -> Result<Self, String> {
-        let effective = kind == observers::NAME;
+        let effective = matches!(kind, observers::NAME | plugins::NAME);
         if !matches!(format, "text" | "json") {
             return Err("format must be `text` or `json`.".into());
         }

@@ -104,7 +104,7 @@ impl Tool {
                 &[],
             ),
             Self::Inspect => (
-                "Inspect Magento modules, dependencies, DI configuration, observers, layouts, UI components, UI templates, ACL resources, admin menus, and JavaScript configuration. Use help, detailed_schema, or query. Query types include module, module_dependencies, di_config, observers_for_event, layout_entities, ui_component, ui_template, acl_or_menu, and js_config.",
+                "Inspect Magento modules, dependencies, DI configuration, observers, layouts, UI components, UI templates, ACL resources, admin menus, and JavaScript configuration. Use help, detailed_schema, or query. Query types include module, module_dependencies, di_config, plugins_for_method, observers_for_event, layout_entities, ui_component, ui_template, acl_or_menu, and js_config.",
                 json!({"mode":{"type":"string"}, "queryType":{"type":"string"},
                     "parametersJson":{"type":"string"}}),
                 &["mode"],
